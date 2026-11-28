@@ -23,6 +23,10 @@ static struct globals main_conn;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
 static struct wl_surface *parent, *child, *stamp;
+static struct xdg_wm_base *wm;
+static struct xdg_surface *parent_xdg;
+static struct wl_surface *popup_surface;
+static bool popup_configured;
 static struct ext_background_effect_surface_v1 *effect;
 static bool configured, has_blur;
 static unsigned capability_events, last_capability_ack;
@@ -119,15 +123,18 @@ static void attach_image(struct wl_surface *surface, int w, int h, uint32_t colo
     int fd = memfd_create("effect-probe", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, bytes) < 0) { perror("SHM backing"); exit(1); }
     /* A newly extended memfd is already zero (the transparent child). */
-    if (surface == parent || color) {
+    if (surface == parent || surface == popup_surface || color) {
         uint32_t *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED) { perror("SHM mmap"); exit(1); }
         if (surface == parent) {
             for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
                 p[y * w + x] = effect_pixel(x, y);
+        } else if (surface == popup_surface) {
+            /* Only the right half passes the rule's alpha mask. */
+            for (int y = 0; y < h; y++) for (int x = w / 2; x < w; x++)
+                p[y * w + x] = UINT32_C(0x02000000);
         } else {
-            /* Only the stamp is opaque. Damaging the whole transparent
-             * overlay forces a fresh composite of the target under test. */
+            /* Only this tile differs between successive stamp buffers. */
             for (int y = STAMP_Y; y < STAMP_Y + STAMP_SIZE; y++)
                 for (int x = STAMP_X; x < STAMP_X + STAMP_SIZE; x++) p[y * w + x] = color;
         }
@@ -140,7 +147,8 @@ static void attach_image(struct wl_surface *surface, int w, int h, uint32_t colo
     wl_shm_pool_destroy(pool);
     close(fd);
     wl_surface_attach(surface, buffer, 0, 0);
-    wl_surface_damage(surface, 0, 0, w, h);
+    if (surface == stamp) wl_surface_damage(surface, STAMP_X, STAMP_Y, STAMP_SIZE, STAMP_SIZE);
+    else wl_surface_damage(surface, 0, 0, w, h);
 }
 static void setup_scene(void) {
     struct globals *g = &main_conn;
@@ -148,7 +156,7 @@ static void setup_scene(void) {
     compositor = wl_registry_bind(g->registry, g->compositor, &wl_compositor_interface, 1);
     struct wl_subcompositor *sub = wl_registry_bind(g->registry, g->subcompositor, &wl_subcompositor_interface, 1);
     shm = wl_registry_bind(g->registry, g->shm, &wl_shm_interface, 1);
-    struct xdg_wm_base *wm = wl_registry_bind(g->registry, g->wm, &xdg_wm_base_interface, 1);
+    wm = wl_registry_bind(g->registry, g->wm, &xdg_wm_base_interface, 1);
     xdg_wm_base_add_listener(wm, &wm_listener, NULL);
     /* This binding never creates an effect and stays bound across reloads. */
     struct ext_background_effect_manager_v1 *observer = bind_manager(g);
@@ -158,9 +166,9 @@ static void setup_scene(void) {
     last_capability_ack = capability_events;
 
     parent = wl_compositor_create_surface(compositor);
-    struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(wm, parent);
-    xdg_surface_add_listener(xdg, &surface_listener, NULL);
-    struct xdg_toplevel *top = xdg_surface_get_toplevel(xdg);
+    parent_xdg = xdg_wm_base_get_xdg_surface(wm, parent);
+    xdg_surface_add_listener(parent_xdg, &surface_listener, NULL);
+    struct xdg_toplevel *top = xdg_surface_get_toplevel(parent_xdg);
     xdg_toplevel_add_listener(top, &toplevel_listener, NULL);
     xdg_toplevel_set_title(top, "Anland background effect probe");
     xdg_toplevel_set_fullscreen(top, NULL);
@@ -242,6 +250,52 @@ static void set_region(void) {
     wl_region_add(region, 0, 0, CHILD_W, CHILD_H); /* a retained wl_region pointer would lose the hole */
     wl_region_destroy(region); /* request has copy semantics */
 }
+/* Unlike the synchronized child, an xdg_popup can carry both the parent's
+ * blur_popups rule and its own client request, over the same checkerboard. */
+static void popup_geometry(void *data, struct xdg_popup *popup, int32_t x, int32_t y,
+        int32_t width, int32_t height) {
+    (void)data; (void)popup;
+    if (x != CHILD_X || y != CHILD_Y || width != CHILD_W || height != CHILD_H)
+        fail("unexpected popup geometry");
+}
+static void popup_done(void *data, struct xdg_popup *popup) {
+    (void)data; (void)popup; fail("popup dismissed");
+}
+static void popup_configure(void *data, struct xdg_surface *surface, uint32_t serial) {
+    (void)data;
+    xdg_surface_ack_configure(surface, serial);
+    popup_configured = true;
+}
+static void map_popup(void) {
+    static const struct xdg_popup_listener listener = { .configure = popup_geometry, .popup_done = popup_done };
+    static const struct xdg_surface_listener xdg_listener = { .configure = popup_configure };
+    popup_surface = wl_compositor_create_surface(compositor);
+    struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(wm, popup_surface);
+    xdg_surface_add_listener(xdg, &xdg_listener, NULL);
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm);
+    xdg_positioner_set_size(pos, CHILD_W, CHILD_H);
+    xdg_positioner_set_anchor_rect(pos, CHILD_X, CHILD_Y, 1, 1);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    struct xdg_popup *popup = xdg_surface_get_popup(xdg, parent_xdg, pos);
+    xdg_popup_add_listener(popup, &listener, NULL);
+    xdg_positioner_destroy(pos);
+    wl_surface_commit(popup_surface);
+    while (!popup_configured) dispatch();
+    attach_image(popup_surface, CHILD_W, CHILD_H, 0);
+    wl_surface_commit(popup_surface);
+}
+static void request_popup_blur(void) {
+    struct ext_background_effect_manager_v1 *factory = bind_manager(&main_conn);
+    struct ext_background_effect_surface_v1 *popup_effect =
+        ext_background_effect_manager_v1_get_background_effect(factory, popup_surface);
+    ext_background_effect_manager_v1_destroy(factory);
+    struct wl_region *top_half = wl_compositor_create_region(compositor);
+    wl_region_add(top_half, 0, 0, CHILD_W, CHILD_H / 2);
+    ext_background_effect_surface_v1_set_blur_region(popup_effect, top_half);
+    wl_region_destroy(top_half);
+    wl_surface_commit(popup_surface);
+}
 static void command(const char *line, const char *path) {
     if (!strcmp(line, "set") || !strcmp(line, "null") || !strcmp(line, "destroy")) {
         if (!effect) fail("command requires a live effect");
@@ -250,6 +304,9 @@ static void command(const char *line, const char *path) {
         else { ext_background_effect_surface_v1_destroy(effect); effect = NULL; }
     } else if (!strcmp(line, "child")) wl_surface_commit(child);
     else if (!strcmp(line, "parent")) wl_surface_commit(parent);
+    else if (!strcmp(line, "popup")) map_popup();
+    else if (!strcmp(line, "popup-request")) request_popup_blur();
+    else if (!strcmp(line, "popup-commit")) wl_surface_commit(popup_surface);
     else if (!strcmp(line, "recreate")) create_effect();
     else if (!strcmp(line, "disabled") || !strcmp(line, "enabled")) {
         bool want_blur = !strcmp(line, "enabled");

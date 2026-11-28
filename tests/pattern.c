@@ -3,6 +3,7 @@
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #include <linux/input-event-codes.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +114,20 @@ static void removed(void *d, struct wl_registry *r, uint32_t id) {
     (void)d; (void)r;
     if (id == output_id && !done) { fputs("wl_output removed during suspend\n", stderr); exit(1); }
 }
+static unsigned frame_callbacks;
+static int requesting_frames;
+static void request_frame_only(void);
+static void frame_done(void *data, struct wl_callback *cb, uint32_t msec) {
+    (void)data; (void)msec;
+    wl_callback_destroy(cb);
+    if (++frame_callbacks == 3) puts("received three callback-only frames");
+    request_frame_only();
+}
+static void request_frame_only(void) {
+    static const struct wl_callback_listener listener = { .done = frame_done };
+    wl_callback_add_listener(wl_surface_frame(surface), &listener, NULL);
+    wl_surface_commit(surface); /* No attach or damage. */
+}
 int main(int argc, char **argv) {
     if (argc != 2 || argv[1][0] != '/') { fprintf(stderr,"usage: pattern /absolute/private/wayland.sock\n"); return 2; }
     unsetenv("WAYLAND_SOCKET"); /* never use an inherited connection */
@@ -133,7 +148,21 @@ int main(int argc, char **argv) {
     const struct xdg_toplevel_listener tl = { .configure=size,.close=closed };
     xdg_toplevel_add_listener(t,&tl,NULL); xdg_toplevel_set_title(t,"Anland smoke");
     xdg_toplevel_set_fullscreen(t,NULL); wl_surface_commit(surface);
-    while (!done) if (wl_display_dispatch(disp) < 0) { perror("Wayland dispatch"); return 1; }
+    const char *ack = getenv("ANLAND_TEST_KEY_ACK");
+    while (!done) {
+        if (wl_display_dispatch(disp) < 0) { perror("Wayland dispatch"); return 1; }
+        if (ack && configured && !requesting_frames) {
+            request_frame_only();
+            requesting_frames = 1;
+        }
+        if (ack && phase == 1) {
+            /* The compositor has processed draw()'s commit before the next slot. */
+            if (wl_display_roundtrip(disp) < 0) { perror("commit roundtrip"); return 1; }
+            int fd = open(ack, O_WRONLY | O_CLOEXEC);
+            if (fd < 0 || write(fd, "A", 1) != 1) { perror("commit ACK"); return 1; }
+            close(fd); ack = NULL;
+        }
+    }
     printf("same wl_output global %u; fullscreen client survived both reconnects\n", output_id);
     /* Keep the surface mapped until the consumer sees our acknowledgement. */
     for (;;) if (wl_display_dispatch(disp) < 0) break;

@@ -1,0 +1,783 @@
+From 8274996995a3b1495324c992d401617f17b75e39 Mon Sep 17 00:00:00 2001
+From: NEURAX-FX <234716687+NEURAX-FX@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:51:50 +0800
+Subject: [PATCH] backend: render into the selected Anland slot and order GPU
+ handoff
+
+Use the selected wlr_buffer as the scene target for frame and modeset commits. Repair it with the scene damage ring. Return clean slots without a GL pass, preserving frame callbacks and physical presentation accounting.
+Gate the optional one-slot transport on same-ICD scoped import and native fences. Order actual writes after the Android release, forward the dependency when reusing pixels, and retire failed sessions without publishing their buffers.
+---
+ meson.build                                   |   5 +
+ src/output/output.cpp                         |  21 ++-
+ src/output/output.h                           |   3 +
+ src/server/anland_backend.c                   | 133 +++++++++++++-----
+ src/server/anland_backend.h                   |   9 ++
+ src/server/backend_manager.cpp                |   5 +
+ src/server/server_events.cpp                  |   2 +-
+ .../include/umbrielfx/render/output_blit.h    |   9 --
+ .../include/umbrielfx/render/output_handoff.h |  20 +++
+ umbrielfx/include/umbrielfx/types/wlr_scene.h |   8 ++
+ .../internal/render/fx_renderer/fx_renderer.h |   3 +
+ umbrielfx/render/fx_renderer/fx_renderer.c    | 127 ++++++++++++++---
+ umbrielfx/types/scene/wlr_scene.c             |  52 +++++--
+ 13 files changed, 317 insertions(+), 80 deletions(-)
+ delete mode 100644 umbrielfx/include/umbrielfx/render/output_blit.h
+ create mode 100644 umbrielfx/include/umbrielfx/render/output_handoff.h
+
+diff --git a/meson.build b/meson.build
+index 4650414..071097f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -939,6 +939,11 @@ anland_config = configuration_data()
+ anland_config.set10('UMBRIEL_HAS_ANLAND', anland_dep.found())
+ configure_file(output: 'umbriel_anland_config.h', configuration: anland_config)
+ if anland_dep.found()
++  if not meson.get_compiler('c').has_function(
++    'take_slot_fence', prefix: '#include <display_producer.h>', dependencies: anland_dep,
++  )
++    error('Anland requires the display-producer SDK with GPU staging support (see sources.env)')
++  endif
+   core_sources += files('src/server/anland_backend.c', 'src/server/anland_input.c')
+   umbriel_core_deps += anland_dep
+ endif
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index ad7fd78..7d7f0a8 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -1026,7 +1026,7 @@ namespace umbriel {
+         const RenderedStateCommitResult commitResult = commitRenderedState(
+             frameState,
+             [&](wlr_output_state& pending) {
+-              return wlr_scene_output_build_state(m_sceneOutput, &pending, &sceneOptions);
++              return buildSceneState(pending, sceneOptions);
+             },
+             [&](const wlr_output_state& pending) {
+               SceneCommit observation(*this, pending);
+@@ -2060,6 +2060,15 @@ namespace umbriel {
+     }
+   }
+ 
++  bool Output::buildSceneState(wlr_output_state& state, wlr_scene_output_state_options& options) {
++#if UMBRIEL_HAS_ANLAND
++    if (umbriel_anland_is_backend(m_output->backend)) {
++      return umbriel_anland_build_state(m_sceneOutput, &state, &options);
++    }
++#endif
++    return wlr_scene_output_build_state(m_sceneOutput, &state, &options);
++  }
++
+   void Output::handleFrame() {
+     UMBRIEL_ZONE("Output::handleFrame");
+     // A failed DRM commit can immediately queue another frame after logind revokes device access. Stop before that
+@@ -2243,7 +2252,13 @@ namespace umbriel {
+         m_server->updateOutputManagerConfig();
+       }
+     }
+-    if (!hdrTransitionPending && (sceneChanged || m_gammaDirty || m_vrrPending)) {
++    bool buildFrame = sceneChanged || m_gammaDirty || m_vrrPending;
++#if UMBRIEL_HAS_ANLAND
++    if (!hdrTransitionPending && !buildFrame && umbriel_anland_is_backend(m_output->backend)) {
++      buildFrame = !umbriel_anland_submit_idle(m_sceneOutput);
++    }
++#endif
++    if (!hdrTransitionPending && buildFrame) {
+       m_inFrame = true;
+       if (effectFrame) {
+         ++m_effectFrames;
+@@ -2271,7 +2286,7 @@ namespace umbriel {
+       bool built = false;
+       {
+         UMBRIEL_ZONE("Output::buildState");
+-        built = wlr_scene_output_build_state(m_sceneOutput, &state, &sceneOptions);
++        built = buildSceneState(state, sceneOptions);
+       }
+       if (!built && sceneOptions.require_animation_success) {
+         // Reject the incomplete frame and resume native slide at the same progress.
+diff --git a/src/output/output.h b/src/output/output.h
+index 82b539f..9f6ccbc 100644
+--- a/src/output/output.h
++++ b/src/output/output.h
+@@ -25,6 +25,7 @@ struct wlr_buffer;
+ struct wlr_output_layout_output;
+ struct wlr_scene_rect;
+ struct wlr_scene_output;
++struct wlr_scene_output_state_options;
+ struct wlr_scene_optimized_blur;
+ struct wlr_scene_tree;
+ struct wlr_surface;
+@@ -84,6 +85,8 @@ namespace umbriel {
+     // Fullscreen stacking and top-layer keyboard priority share the same presentation state.
+     bool fullscreenAboveTopLayer() const { return m_fullscreenAboveTopLayer; }
+ 
++    bool buildSceneState(wlr_output_state& state, wlr_scene_output_state_options& options);
++
+     void arrangeLayers();
+     // Record that something on this output became stale; flushed at the top of the next frame. Schedules that frame, so
+     // recording is always enough on its own: marking work that nothing then asks for would simply never happen.
+diff --git a/src/server/anland_backend.c b/src/server/anland_backend.c
+index c1c936e..bae1f43 100644
+--- a/src/server/anland_backend.c
++++ b/src/server/anland_backend.c
+@@ -14,7 +14,8 @@
+ #include <sys/un.h>
+ #include <time.h>
+ #include <unistd.h>
+-#include <umbrielfx/render/output_blit.h>
++#include <umbrielfx/render/output_handoff.h>
++#include <umbrielfx/types/wlr_scene.h>
+ #include <wlr/backend/interface.h>
+ #include <wlr/interfaces/wlr_buffer.h>
+ #include <wlr/interfaces/wlr_output.h>
+@@ -27,7 +28,7 @@ enum { RETRY_MS = 250, REPORTS = 32 };
+ struct slot {
+     struct wlr_buffer base;
+     struct wlr_dmabuf_attributes attrs;
+-    uint64_t contents;
++    bool bound;
+ };
+ 
+ struct report {
+@@ -44,12 +45,11 @@ struct backend {
+     struct umbriel_anland_input *input;
+     display_ctx *ctx;
+     char socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
+-    int drm_fd, count, target;
++    int drm_fd, count, target, release_fd;
+     uint32_t width, height, refresh;
+-    bool announced, retiring;
++    bool announced, retiring, allow_staging, gpu_staging, built, drew;
+     struct slot *slots[MAX_BUFS];
+-    struct wlr_buffer *last; /* pin the composed image until its replacement */
+-    uint64_t revision, serial;
++    uint64_t serial, reused;
+     struct report reports[REPORTS];
+ };
+ 
+@@ -138,21 +138,18 @@ static void presentation(void *data, uint64_t serial, uint64_t ns) {
+     send_report(b, r->commit, ns);
+ }
+ 
+-/* A ready token, a completed render and a display timestamp are three
+- * different things. A legacy consumer never reports physical presentation. */
+-static bool submit(struct backend *b, struct wlr_buffer *image, uint64_t revision, bool new_commit) {
+-    if (!image || b->retiring || b->target < 0 || is_fallback(b->ctx) ||
++/* An unchanged frame forwards Android's original dependency, not a fence
++ * from an unrelated empty GL stream. No GPU operation is needed. */
++static bool submit(struct backend *b, bool new_commit) {
++    if (b->retiring || b->target < 0 || is_fallback(b->ctx) ||
+         b->target != get_selected_idx_raw(b->ctx)) return false;
+-    struct slot *s = b->slots[b->target];
+-    int fence = -1;
+-    if (s->contents != revision &&
+-        !fx_renderer_blit_output_fenced(b->output.renderer, image, &s->base, &fence)) {
+-        wlr_log(WLR_ERROR, "Anland: cannot blit the composed output into slot %d", b->target);
+-        return false;
+-    }
+-    set_render_fence(b->ctx, fence); /* takes ownership, including failure */
++    int fence = b->release_fd;
++    b->release_fd = -1;
++    if (b->drew && !fx_renderer_export_done(b->output.renderer, !b->gpu_staging, &fence)) return false;
++    set_render_fence(b->ctx, fence); /* takes ownership */
+     if (trigger_refresh(b->ctx) != 0 || is_fallback(b->ctx)) return false;
+-    s->contents = revision;
++    b->reused += !b->drew;
++    b->built = b->drew = false;
+     b->target = -1;
+     ++b->serial;
+     struct report *r = &b->reports[b->serial % REPORTS];
+@@ -162,6 +159,46 @@ static bool submit(struct backend *b, struct wlr_buffer *image, uint64_t revisio
+     return true;
+ }
+ 
++bool umbriel_anland_submit_idle(struct wlr_scene_output *scene) {
++    struct backend *b = from_output(scene->output);
++    if (b->target < 0) return true;
++    if (b->built || b->drew) return false;
++    if (umbrielfx_scene_target_needs_repair(scene, &b->slots[b->target]->base)) return false;
++    if (!submit(b, false)) retire(b);
++    return true;
++}
++
++static bool prepare_draw(struct wlr_output *output) {
++    struct backend *b = from_output(output);
++    int fd = b->release_fd;
++    b->release_fd = -1;
++    if (!fx_renderer_wait_release(output->renderer, fd)) return false;
++    b->drew = true;
++    return true;
++}
++
++bool umbriel_anland_build_state(struct wlr_scene_output *scene, struct wlr_output_state *state,
++                                struct wlr_scene_output_state_options *options) {
++    struct backend *b = from_output(scene->output);
++    if (b->target < 0 || b->target != get_selected_idx_raw(b->ctx)) return false;
++    struct slot *slot = b->slots[b->target];
++    if (b->gpu_staging && !slot->bound) {
++        if (!fx_renderer_bind_staging(scene->output->renderer, &slot->base)) {
++            wlr_log(WLR_ERROR, "Anland: scoped GPU-uncached slot import failed");
++            retire(b);
++            return false;
++        }
++        slot->bound = true;
++        wlr_log(WLR_INFO, "Anland: PanVK GPU-uncached staging import confirmed");
++    }
++    if (b->built) wlr_damage_ring_add_whole(&scene->damage_ring); /* prior build not committed */
++    options->target = &slot->base;
++    options->prepare_target = prepare_draw;
++    b->built = wlr_scene_output_build_state(scene, state, options);
++    if (!b->built) retire(b); /* never acknowledge a partially rendered slot */
++    return b->built;
++}
++
+ static bool output_test(struct wlr_output *output, const struct wlr_output_state *s) {
+     struct backend *b = from_output(output);
+     if (b->retiring || (s->committed & ~(WLR_OUTPUT_STATE_BACKEND_OPTIONAL | WLR_OUTPUT_STATE_BUFFER |
+@@ -182,12 +219,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
+     struct backend *b = from_output(output);
+     if (!output_test(output, s)) return false;
+     if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
+-    if (b->target < 0) return false;
+-    if (!submit(b, s->buffer, b->revision + 1, true)) { retire(b); return false; }
+-    struct wlr_buffer *old = b->last;
+-    b->last = wlr_buffer_lock(s->buffer);
+-    wlr_buffer_unlock(old);
+-    ++b->revision;
++    if (b->target < 0 || s->buffer != &b->slots[b->target]->base || !b->built) return false;
++    if (!submit(b, true)) { retire(b); return false; }
+     return true;
+ }
+ 
+@@ -204,8 +237,16 @@ static int input_ready(int fd, uint32_t mask, void *data);
+ static int ready(int fd, uint32_t mask, void *data) {
+     struct backend *b = data;
+     eventfd_t n;
+-    if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) || poll_buffer_ready(b->ctx, 0) < 0 ||
+-        eventfd_read(fd, &n) < 0 || n != 1 || b->target >= 0) { retire(b); return 0; }
++    if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) || poll_buffer_ready(b->ctx, 0) < 0 || b->target >= 0) {
++        retire(b); return 0;
++    }
++    if (b->gpu_staging) {
++        int rc = read_buffer_ready(b->ctx);
++        if (!rc) return 0;
++        if (rc < 0 || (b->release_fd = take_slot_fence(b->ctx)) < -1) { retire(b); return 0; }
++    } else if (eventfd_read(fd, &n) < 0 || n != 1) {
++        retire(b); return 0;
++    }
+     b->target = get_selected_idx_raw(b->ctx);
+     if (b->target < 0 || b->target >= b->count) { retire(b); return 0; }
+     if (!b->announced) {
+@@ -218,7 +259,7 @@ static int ready(int fd, uint32_t mask, void *data) {
+         wlr_output_set_description(&b->output, "Anland Android display");
+         b->announced = true;
+         wl_signal_emit_mutable(&b->base.events.new_output, &b->output);
+-        if (!b->output.enabled || !b->last) {
++        if (!b->output.enabled || !b->serial) {
+             /* Never retain a failed initial enable as the logical desktop. */
+             wlr_log(WLR_ERROR, "Anland: initial output configuration failed");
+             wlr_output_destroy(&b->output);
+@@ -232,7 +273,8 @@ static int ready(int fd, uint32_t mask, void *data) {
+         if (b->input)
+             b->data_source = wl_event_loop_add_fd(b->loop, get_data_fd(b->ctx), WL_EVENT_READABLE, input_ready, b);
+         if (!b->data_source) { retire(b); return 0; }
+-        wlr_log(WLR_INFO, "Anland: consumer attached (%ux%u)", b->width, b->height);
++        wlr_log(WLR_INFO, "Anland: consumer attached (%ux%u, %s)", b->width, b->height,
++            b->gpu_staging ? "GPU staging" : "legacy");
+     }
+     if (b->target < 0) return 0; /* initial enable already submitted this slot */
+     if ((int)b->width != b->output.width || (int)b->height != b->output.height ||
+@@ -242,13 +284,12 @@ static int ready(int fd, uint32_t mask, void *data) {
+         struct wlr_output_state s;
+         wlr_output_state_init(&s);
+         wlr_output_state_set_custom_mode(&s, b->width, b->height, b->refresh);
+-        if (b->last) wlr_output_state_set_buffer(&s, b->last); /* live refresh-only change */
+         wlr_output_send_request_state(&b->output, &s);
+         wlr_output_state_finish(&s);
+         if (b->target >= 0) retire(b); /* requested mode was not committed */
+         return 0;
+     }
+-    if (!b->last) {
++    if (!b->serial) {
+         /* Damage the first frame even if no client changed while suspended. */
+         pixman_region32_t region;
+         pixman_region32_init_rect(&region, 0, 0, b->width, b->height);
+@@ -257,9 +298,9 @@ static int ready(int fd, uint32_t mask, void *data) {
+         pixman_region32_fini(&region);
+     }
+     wlr_output_send_frame(&b->output);
+-    /* No damage: Android still expects a completion for each selected slot.
+-     * Only copy on first use or if this slot has an older revision. */
+-    if (!b->retiring && b->target >= 0 && !submit(b, b->last, b->revision, false)) retire(b);
++    /* Every ready token needs either a committed draw or a confirmed clean
++     * handoff. Don't publish a slot if a lock mask, build or commit failed. */
++    if (!b->retiring && b->target >= 0) retire(b);
+     b->output.frame_pending = true; /* asynchronous damage waits for the next slot */
+     return 0;
+ }
+@@ -286,8 +327,11 @@ static void end_session(struct backend *b) {
+     for (size_t i = 0; i < REPORTS; ++i) {
+         if (b->announced && b->reports[i].serial) send_report(b, b->reports[i].commit, 0);
+     }
+-    wlr_buffer_unlock(b->last);
+-    b->last = NULL;
++    if (b->release_fd >= 0) close(b->release_fd);
++    b->release_fd = -1;
++    if (b->serial) wlr_log(WLR_INFO, "Anland: %s detached; %llu draws, %llu unchanged handoffs",
++        b->gpu_staging ? "GPU staging" : "legacy", (unsigned long long)(b->serial - b->reused),
++        (unsigned long long)b->reused);
+     for (size_t i = 0; i < MAX_BUFS; ++i) {
+         if (b->slots[i]) wlr_buffer_drop(&b->slots[i]->base);
+         b->slots[i] = NULL;
+@@ -298,7 +342,8 @@ static void end_session(struct backend *b) {
+         b->ctx = NULL;
+     }
+     b->count = 0;
+-    b->serial = b->revision = 0;
++    b->serial = b->reused = 0;
++    b->built = b->drew = b->gpu_staging = false;
+     memset(b->reports, 0, sizeof(b->reports));
+     b->retiring = false;
+ }
+@@ -308,9 +353,12 @@ static int service(void *data) {
+     if (b->retiring) {
+         end_session(b);
+     } else if (!b->ready_source) {
+-        if (!b->ctx && connect_to_deamon_deferred(&b->ctx, b->socket) == 0)
++        if (!b->ctx && connect_to_deamon_deferred(&b->ctx, b->socket) == 0) {
+             set_pre_release_callback(b->ctx, retire, b);
++            allow_gpu_staging(b->ctx, b->allow_staging);
++        }
+         if (b->ctx && try_exit_fallback(b->ctx) == 0) {
++            b->gpu_staging = uses_gpu_staging(b->ctx);
+             uint32_t w, h, fmt;
+             get_screen_info(b->ctx, &w, &h, &fmt, &b->refresh);
+             if (b->refresh > INT_MAX || !import_pool(b)) {
+@@ -367,6 +415,13 @@ static const struct wlr_backend_impl impl = { .start = start, .destroy = destroy
+ 
+ bool umbriel_anland_is_backend(struct wlr_backend *base) { return base && base->impl == &impl; }
+ 
++void umbriel_anland_set_renderer(struct wlr_backend *base, struct wlr_renderer *renderer) {
++    struct backend *b = wl_container_of(base, b, base);
++    b->allow_staging = fx_renderer_supports_staging(renderer);
++    if (!b->allow_staging && getenv("ANLAND_PANVK_ICD"))
++        wlr_log(WLR_INFO, "Anland: scoped PanVK import or EGL native fences unavailable; legacy only");
++}
++
+ struct wlr_backend *umbriel_anland_backend_create(struct wl_event_loop *loop) {
+     const char *socket = getenv("ANLAND_SOCKET"), *node = getenv("ANLAND_DRM_DEVICE");
+     if (!socket) socket = "/run/display.sock";
+@@ -380,7 +435,7 @@ struct wlr_backend *umbriel_anland_backend_create(struct wl_event_loop *loop) {
+     b->drm_fd = open(node, O_RDWR | O_CLOEXEC);
+     if (b->drm_fd < 0) { wlr_log_errno(WLR_ERROR, "Anland: open %s", node); free(b); return NULL; }
+     b->loop = loop;
+-    b->target = -1;
++    b->target = b->release_fd = -1;
+     wlr_backend_init(&b->base, &impl);
+     b->base.buffer_caps = WLR_BUFFER_CAP_DMABUF;
+     b->loop_destroy.notify = loop_destroy;
+diff --git a/src/server/anland_backend.h b/src/server/anland_backend.h
+index 4ef281c..bfa2d8b 100644
+--- a/src/server/anland_backend.h
++++ b/src/server/anland_backend.h
+@@ -6,8 +6,17 @@ extern "C" {
+ #endif
+ struct wl_event_loop;
+ struct wlr_backend;
++struct wlr_output;
++struct wlr_renderer;
++struct wlr_scene_output;
++struct wlr_output_state;
++struct wlr_scene_output_state_options;
+ struct wlr_backend *umbriel_anland_backend_create(struct wl_event_loop *loop);
+ bool umbriel_anland_is_backend(struct wlr_backend *backend);
++void umbriel_anland_set_renderer(struct wlr_backend *backend, struct wlr_renderer *renderer);
++bool umbriel_anland_submit_idle(struct wlr_scene_output *scene);
++bool umbriel_anland_build_state(struct wlr_scene_output *scene, struct wlr_output_state *state,
++    struct wlr_scene_output_state_options *options);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/server/backend_manager.cpp b/src/server/backend_manager.cpp
+index 7838249..6a6f732 100644
+--- a/src/server/backend_manager.cpp
++++ b/src/server/backend_manager.cpp
+@@ -929,6 +929,11 @@ namespace umbriel {
+     wlr_renderer* renderer = m_impl->createRenderer();
+     if (renderer != nullptr) {
+       fx_renderer_set_nvidia_sync_workaround(renderer, config().general.nvidiaSyncWorkaround);
++#if UMBRIEL_HAS_ANLAND
++      if (umbriel_anland_is_backend(backend())) {
++        umbriel_anland_set_renderer(backend(), renderer);
++      }
++#endif
+     }
+     return renderer;
+   }
+diff --git a/src/server/server_events.cpp b/src/server/server_events.cpp
+index 0da80bd..b725bab 100644
+--- a/src/server/server_events.cpp
++++ b/src/server/server_events.cpp
+@@ -3987,7 +3987,7 @@ namespace umbriel {
+         // Test frames must carry the same supplied transform as regular frames
+         // or the built state silently drops SDR gamut mapping.
+         options.color_transform = output->stagedSdrGamutTransform();
+-        if (!wlr_scene_output_build_state(output->sceneOutput(), &pending[i].base, &options)) {
++        if (!output->buildSceneState(pending[i].base, options)) {
+           kLog.error("failed to build output-management scene state for '{}'", pending[i].output->name);
+           return false;
+         }
+diff --git a/umbrielfx/include/umbrielfx/render/output_blit.h b/umbrielfx/include/umbrielfx/render/output_blit.h
+deleted file mode 100644
+index 4abd444..0000000
+--- a/umbrielfx/include/umbrielfx/render/output_blit.h
++++ /dev/null
+@@ -1,9 +0,0 @@
+-#pragma once
+-#include <stdbool.h>
+-struct wlr_renderer;
+-struct wlr_buffer;
+-
+-/* Copy the composed display image, not a screencopy view. On success *fence is
+- * an owned sync_file fd, or -1 if the GPU has already completed the write. */
+-bool fx_renderer_blit_output_fenced(struct wlr_renderer *renderer, struct wlr_buffer *source,
+-                                    struct wlr_buffer *target, int *fence);
+diff --git a/umbrielfx/include/umbrielfx/render/output_handoff.h b/umbrielfx/include/umbrielfx/render/output_handoff.h
+new file mode 100644
+index 0000000..0e6e7c9
+--- /dev/null
++++ b/umbrielfx/include/umbrielfx/render/output_handoff.h
+@@ -0,0 +1,20 @@
++#pragma once
++#include <stdbool.h>
++struct wlr_renderer;
++struct wlr_buffer;
++
++/* Probe after renderer creation: requires working native-fence export, GPU
++ * wait, and the scoped import hook in the already-loaded PanVK ICD. */
++bool fx_renderer_supports_staging(struct wlr_renderer *renderer);
++
++/* Call once, before any other import of this staging buffer. Subsequent
++ * render passes use the framebuffer cached on the wlr_buffer. */
++bool fx_renderer_bind_staging(struct wlr_renderer *renderer, struct wlr_buffer *buffer);
++
++/* Queue before drawing. Consumes owned_fd even on failure; -1 is a no-op.
++ * For an unchanged frame forward its fd instead of calling this function. */
++bool fx_renderer_wait_release(struct wlr_renderer *renderer, int owned_fd);
++
++/* Call after submission. Returns an owned sync_file, or -1 after glFinish
++ * only when allow_legacy_finish is true. Never enable it for GPU staging. */
++bool fx_renderer_export_done(struct wlr_renderer *renderer, bool allow_legacy_finish, int *owned_fd);
+diff --git a/umbrielfx/include/umbrielfx/types/wlr_scene.h b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+index 9fb784e..41f8c7e 100644
+--- a/umbrielfx/include/umbrielfx/types/wlr_scene.h
++++ b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+@@ -1209,6 +1209,11 @@ struct wlr_scene_output_state_options {
+   // Participating roots supply the workspace isolation identities and transition slot.
+   // Render each complete output scene, then composite the pair once.
+   struct wlr_scene_node *workspace_from, *workspace_to;
++
++  // Pull outputs supply one writable target instead of acquiring a swapchain buffer.
++  // prepare_target orders external readers before a draw; it is not called for reuse.
++  struct wlr_buffer* target;
++  bool (*prepare_target)(struct wlr_output* output);
+ };
+ 
+ /**
+@@ -1217,6 +1222,9 @@ struct wlr_scene_output_state_options {
+  */
+ bool wlr_scene_output_needs_frame(struct wlr_scene_output* scene_output);
+ 
++/** Non-consuming check of this buffer's accumulated repair damage. */
++bool umbrielfx_scene_target_needs_repair(struct wlr_scene_output* output, const struct wlr_buffer* buffer);
++
+ /** Damage a box in wlr_output.events.damage coordinates. */
+ void wlr_scene_output_damage_box(struct wlr_scene_output* scene_output, const struct wlr_box* box);
+ 
+diff --git a/umbrielfx/internal/render/fx_renderer/fx_renderer.h b/umbrielfx/internal/render/fx_renderer/fx_renderer.h
+index e9b553b..5ddf590 100644
+--- a/umbrielfx/internal/render/fx_renderer/fx_renderer.h
++++ b/umbrielfx/internal/render/fx_renderer/fx_renderer.h
+@@ -216,6 +216,9 @@ struct fx_renderer {
+   struct wlr_egl* egl;
+   int drm_fd;
+   struct wlr_allocator* allocator;
++  // Opt-in import policy in the PanVK ICD already loaded by this renderer.
++  void* staging_icd;
++  int (*staging_scope)(int);
+ 
+   struct wlr_drm_format_set shm_texture_formats;
+ 
+diff --git a/umbrielfx/render/fx_renderer/fx_renderer.c b/umbrielfx/render/fx_renderer/fx_renderer.c
+index 7d31918..e4679cf 100644
+--- a/umbrielfx/render/fx_renderer/fx_renderer.c
++++ b/umbrielfx/render/fx_renderer/fx_renderer.c
+@@ -12,12 +12,13 @@
+ #include "render/tracy.h"
+ #include "umbrielfx/render/fx_renderer/fx_offscreen_buffers.h"
+ #include "umbrielfx/render/fx_renderer/fx_renderer.h"
+-#include "umbrielfx/render/output_blit.h"
++#include "umbrielfx/render/output_handoff.h"
+ #include "umbrielfx/render/pass.h"
+ #include "util/time.h"
+ 
+ #include <GLES2/gl2.h>
+ #include <assert.h>
++#include <dlfcn.h>
+ #include <drm_fourcc.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -159,6 +160,10 @@ static void fx_renderer_destroy(struct wlr_renderer* wlr_renderer) {
+     close(renderer->drm_fd);
+   }
+ 
++  if (renderer->staging_icd) {
++    dlclose(renderer->staging_icd);
++  }
++
+   free(renderer);
+ }
+ 
+@@ -302,31 +307,115 @@ GLuint fx_renderer_get_buffer_fbo(struct wlr_renderer* wlr_renderer, struct wlr_
+   return fbo;
+ }
+ 
+-bool fx_renderer_blit_output_fenced(struct wlr_renderer* wlr_renderer, struct wlr_buffer* source,
+-                                    struct wlr_buffer* target, int* fence) {
+-  struct fx_renderer* renderer = fx_get_renderer(wlr_renderer);
++bool fx_renderer_export_done(struct wlr_renderer* wlr_renderer, bool allow_legacy_finish, int* owned_fd) {
++  struct wlr_egl* egl = fx_get_renderer(wlr_renderer)->egl;
+   struct wlr_egl_context previous;
+-  *fence = -1;
+-  if (!wlr_egl_make_current(renderer->egl, &previous)) {
++  *owned_fd = -1;
++  if (!wlr_egl_make_current(egl, &previous)) {
+     return false;
+   }
+-  struct fx_framebuffer* src = fx_framebuffer_get_or_create(renderer, source);
+-  struct fx_framebuffer* dst = fx_framebuffer_get_or_create(renderer, target);
+-  bool ok = src && dst && fx_framebuffer_get_fbo(dst) &&
+-      fx_framebuffer_copy(dst, src, 0, WLR_COLOR_TRANSFER_FUNCTION_GAMMA22);
+-  if (ok) {
+-    EGLSyncKHR sync = wlr_egl_create_sync(renderer->egl, -1);
++  int fd = -1;
++  if (egl->procs.eglDupNativeFenceFDANDROID && egl->procs.eglDestroySyncKHR) {
++    EGLSyncKHR sync = wlr_egl_create_sync(egl, -1);
+     if (sync != EGL_NO_SYNC_KHR) {
+       glFlush();
+-      *fence = wlr_egl_dup_fence_fd(renderer->egl, sync);
+-      wlr_egl_destroy_sync(renderer->egl, sync);
++      fd = wlr_egl_dup_fence_fd(egl, sync);
++      wlr_egl_destroy_sync(egl, sync);
+     }
+-    if (*fence < 0) {
+-      glFinish(); // A bare render-done must mean the target is safe to read.
++  }
++  if (fd < 0 && allow_legacy_finish) {
++    glFinish();
++  }
++  if (!wlr_egl_restore_context(&previous)) {
++    if (fd >= 0) {
++      close(fd);
++    }
++    return false;
++  }
++  *owned_fd = fd;
++  return fd >= 0 || allow_legacy_finish;
++}
++
++bool fx_renderer_wait_release(struct wlr_renderer* wlr_renderer, int owned_fd) {
++  if (owned_fd < 0) {
++    return owned_fd == -1;
++  }
++  struct wlr_egl* egl = fx_get_renderer(wlr_renderer)->egl;
++  struct wlr_egl_context previous;
++  if (!egl->procs.eglWaitSyncKHR || !egl->procs.eglDestroySyncKHR || !wlr_egl_make_current(egl, &previous)) {
++    close(owned_fd);
++    return false;
++  }
++  /* wlr_egl_create_sync duplicates the fd; it never consumes our copy. */
++  EGLSyncKHR sync = wlr_egl_create_sync(egl, owned_fd);
++  close(owned_fd);
++  bool ok = sync != EGL_NO_SYNC_KHR && wlr_egl_wait_sync(egl, sync);
++  wlr_egl_destroy_sync(egl, sync);
++  return wlr_egl_restore_context(&previous) && ok;
++}
++
++bool fx_renderer_supports_staging(struct wlr_renderer* wlr_renderer) {
++  if (!wlr_renderer_is_fx(wlr_renderer)) {
++    return false;
++  }
++  struct fx_renderer* renderer = fx_get_renderer(wlr_renderer);
++  if (renderer->staging_scope) {
++    return true;
++  }
++  const char* path = getenv("ANLAND_PANVK_ICD");
++  if (!path || path[0] != '/' || !renderer->egl->procs.eglWaitSyncKHR) {
++    return false;
++  }
++  int fd;
++  if (!fx_renderer_export_done(wlr_renderer, false, &fd) || !fx_renderer_wait_release(wlr_renderer, fd)) {
++    return false;
++  }
++  void* icd = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
++  if (!icd) {
++    return false;
++  }
++  renderer->staging_scope = (int (*)(int))dlsym(icd, "panvk_kbase_scoped_gpu_uncached_import");
++  if (!renderer->staging_scope) {
++    dlclose(icd);
++    return false;
++  }
++  renderer->staging_icd = icd;
++  return true;
++}
++
++bool fx_renderer_bind_staging(struct wlr_renderer* wlr_renderer, struct wlr_buffer* buffer) {
++  struct fx_renderer* renderer = fx_get_renderer(wlr_renderer);
++  struct wlr_dmabuf_attributes attrs;
++  if (!renderer->staging_scope || !wlr_buffer_get_dmabuf(buffer, &attrs) || attrs.n_planes != 1 || attrs.fd[0] < 0) {
++    return false;
++  }
++  /* Only a first import can be attested. Do not discard another user's
++   * existing framebuffer on failure. */
++  struct fx_framebuffer* fb;
++  wl_list_for_each(fb, &renderer->buffers, link) {
++    if (fb->buffer == buffer) {
++      return false;
++    }
++  }
++  struct wlr_egl_context previous;
++  if (!wlr_egl_make_current(renderer->egl, &previous)) {
++    return false;
++  }
++  GLint previous_fbo, previous_rbo;
++  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_fbo);
++  glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous_rbo);
++  bool ok = false;
++  if (renderer->staging_scope(attrs.fd[0]) >= 0) {
++    fb = fx_framebuffer_get_or_create(renderer, buffer);
++    GLuint fbo = fb ? fx_framebuffer_get_fbo(fb) : 0;
++    ok = renderer->staging_scope(-1) == 1 && fbo != 0;
++    if (!ok && fb) {
++      fx_framebuffer_destroy(fb);
+     }
++    glBindFramebuffer(GL_FRAMEBUFFER, previous_fbo);
++    glBindRenderbuffer(GL_RENDERBUFFER, previous_rbo);
+   }
+-  wlr_egl_restore_context(&previous);
+-  return ok;
++  return wlr_egl_restore_context(&previous) && ok;
+ }
+ 
+ static struct wlr_render_timer* fx_render_timer_create(struct wlr_renderer* wlr_renderer) {
+@@ -642,7 +731,7 @@ struct wlr_renderer* fx_renderer_create_egl(struct wlr_egl* egl) {
+     return NULL;
+   }
+ 
+-  struct fx_renderer* renderer = calloc(1, sizeof(struct fx_renderer));
++  struct fx_renderer* renderer = calloc(1, sizeof(*renderer));
+   if (renderer == NULL) {
+     return NULL;
+   }
+diff --git a/umbrielfx/types/scene/wlr_scene.c b/umbrielfx/types/scene/wlr_scene.c
+index b9b3cb4..59f3276 100644
+--- a/umbrielfx/types/scene/wlr_scene.c
++++ b/umbrielfx/types/scene/wlr_scene.c
+@@ -6124,6 +6124,19 @@ bool wlr_scene_output_needs_frame(struct wlr_scene_output* scene_output) {
+       || scene_output->gamma_lut_changed;
+ }
+ 
++bool umbrielfx_scene_target_needs_repair(struct wlr_scene_output* output, const struct wlr_buffer* buffer) {
++  // rotate_buffer unions current and every *newer* entry. Don't rotate a
++  // clean slot just because Android asked for it, or manufacture scene damage.
++  struct wlr_damage_ring* ring = &output->damage_ring;
++  if (pixman_region32_not_empty(&ring->current)) return true;
++  struct wlr_damage_ring_buffer* entry;
++  wl_list_for_each(entry, &ring->buffers, link) {
++    if (entry->buffer == buffer) return false;
++    if (pixman_region32_not_empty(&entry->damage)) return true;
++  }
++  return true; // First use, including a replacement pool at the same dimensions.
++}
++
+ static bool should_blur_node_extend_damage(
+     struct wlr_scene_node* node, struct fx_gles_render_pass* fx_pass, struct blur_data* blur_data
+ ) {
+@@ -6775,7 +6788,7 @@ static bool scene_output_build_state(
+   enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
+   enum wlr_scene_direct_scanout_status scanout_status;
+   // The policy comes first: an output with scanout turned off reports that, whatever else is on screen.
+-  if (!scene_output->scene->direct_scanout || !scene_output->direct_scanout_enabled) {
++  if (options->target || !scene_output->scene->direct_scanout || !scene_output->direct_scanout_enabled) {
+     scanout_status = WLR_SCENE_DIRECT_SCANOUT_DISABLED;
+   } else if (options->capture_sdr || options->capture_exclusion) {
+     scanout_status = WLR_SCENE_DIRECT_SCANOUT_CAPTURE;
+@@ -6833,17 +6846,23 @@ static bool scene_output_build_state(
+     return true;
+   }
+ 
+-  struct wlr_swapchain* swapchain = options->swapchain;
+-  if (!swapchain) {
+-    if (!wlr_output_configure_primary_swapchain(output, state, &output->swapchain)) {
+-      TRACY_MARK_FRAME;
++  struct wlr_buffer* buffer;
++  if (options->target) {
++    if (options->target->width != resolution_width || options->target->height != resolution_height) {
+       return false;
+     }
+-
+-    swapchain = output->swapchain;
++    buffer = wlr_buffer_lock(options->target);
++  } else {
++    struct wlr_swapchain* swapchain = options->swapchain;
++    if (!swapchain) {
++      if (!wlr_output_configure_primary_swapchain(output, state, &output->swapchain)) {
++        TRACY_MARK_FRAME;
++        return false;
++      }
++      swapchain = output->swapchain;
++    }
++    buffer = wlr_swapchain_acquire(swapchain);
+   }
+-
+-  struct wlr_buffer* buffer = wlr_swapchain_acquire(swapchain);
+   if (buffer == NULL) {
+     TRACY_MARK_FRAME;
+     return false;
+@@ -6868,12 +6887,23 @@ static bool scene_output_build_state(
+       || scene_output->color_transform_dirty
+       || (state->committed & WLR_OUTPUT_STATE_IMAGE_DESCRIPTION)) {
+     const struct wlr_output_image_description* output_description = output_pending_image_description(output, state);
++    if (options->target) wlr_damage_ring_add_whole(&scene_output->damage_ring);
+     if (!scene_output_combine_color_transforms(scene_output, options->color_transform, output_description, gamma_lut)) {
+       wlr_buffer_unlock(buffer);
+       return false;
+     }
+   }
+ 
++  if (options->target && !umbrielfx_scene_target_needs_repair(scene_output, buffer) &&
++      !capture_pending && !options->capture_sdr && !options->require_animation_success &&
++      !options->workspace_from && !scene_output->gamma_lut_changed && !scene_output->in_timeline) {
++    // No writes to this particular slot, even if wlroots requested a frame callback.
++    wlr_output_state_set_buffer(state, buffer);
++    wlr_buffer_unlock(buffer);
++    TRACY_MARK_FRAME;
++    return true;
++  }
++
+   scene_output->in_point++;
+   const struct wlr_buffer_pass_options pass_options = {
+       .timer = timer ? timer->render_timer : NULL,
+@@ -6891,6 +6921,10 @@ static bool scene_output_build_state(
+           || (unfiltered_pass && capture_exclusion && capture_list_has_blur(scene_output, render_data.logical)));
+ 
+   struct wlr_render_pass* render_pass;
++  if (options->prepare_target && !options->prepare_target(output)) {
++    wlr_buffer_unlock(buffer);
++    return false;
++  }
+   if (wlr_renderer_is_fx(output->renderer)) {
+     render_pass = blur_composition ? fx_renderer_begin_offscreen_output_buffer_pass(output, buffer, &pass_options)
+                                    : fx_renderer_begin_output_buffer_pass(output, buffer, &pass_options);
+-- 
+2.56.0
+

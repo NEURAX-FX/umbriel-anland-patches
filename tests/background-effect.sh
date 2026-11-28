@@ -46,6 +46,14 @@ brightness = 1.0
 contrast = 1.0
 saturation = 1.0
 TOML
+    if [[ ${2:-} == popup ]]; then
+        cat >>"$run/next.toml" <<'TOML'
+[[window_rule]]
+match.title = "^Anland background effect probe$"
+blur_popups = true
+blur_ignore_alpha = 0.004
+TOML
+    fi
     mv "$run/next.toml" "$run/config.toml"
 }
 wait_socket() {
@@ -111,5 +119,14 @@ scene child; sample blur
 scene parent; sample sharp
 scene recreate; sample sharp
 scene errors
+
+# Masked rule covers the right half; protocol requests the top half. If a
+# second blur is drawn, the upper left checker cannot match the reference.
+config true popup; "$bin/umbriel" msg config-reload >/dev/null
+scene popup; sample rule-only
+scene popup-request; sample rule-client
+config true; "$bin/umbriel" msg config-reload >/dev/null
+scene popup-commit  # refresh popup rule options; do not re-send its region
+sample restored
 scene quit; pixels quit
-printf 'PASS: Anland pixels, synchronized effect state, config capabilities and protocol errors\n'
+printf 'PASS: Anland pixels, synchronized effect state, config capabilities, protocol errors and rule precedence\n'

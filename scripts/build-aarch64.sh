@@ -88,12 +88,14 @@ c_link_args = ['--sysroot=$sysroot', '-L$gccdir']
 cpp_link_args = ['--sysroot=$sysroot', '-L$gccdir']
 EOF
 build=$buildsrc/build
-meson setup "$build" "$buildsrc" --cross-file "$work/aarch64.ini" --buildtype=release \
+meson setup "$build" "$buildsrc" --cross-file "$work/aarch64.ini" --buildtype=release --prefix=/usr \
     -Danland=enabled -Dtests=disabled -Dharness=disabled
 meson compile -C "$build" -j "$jobs" umbriel
 out=$work/dist
 mkdir -p "$out/lib"
-aarch64-linux-gnu-strip --strip-unneeded -o "$out/umbriel" "$build/umbriel"
+# Install (not just strip) so Meson removes the build host's SDK RPATH.
+meson install -C "$build" --no-rebuild --tags runtime --strip --destdir "$work/umbriel-stage"
+install -m755 "$work/umbriel-stage/usr/bin/umbriel" "$out/umbriel"
 install -m 755 "$stage/usr/lib64/libdisplay_producer.so" "$out/lib/"
 units=$out/systemd/user
 install -Dm644 "$root/systemd/user/umbriel.service.d/20-anland.conf" "$units/umbriel.service.d/20-anland.conf"

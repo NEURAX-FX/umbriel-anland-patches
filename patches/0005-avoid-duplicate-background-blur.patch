@@ -1,0 +1,152 @@
+From e0a171ff6e38bcaeb715bdf25f062e5878e46039 Mon Sep 17 00:00:00 2001
+From: NEURAX-FX <234716687+NEURAX-FX@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:51:50 +0800
+Subject: [PATCH] scene: apply one backdrop blur per requesting surface
+
+Keep rule geometry and masks when the same surface also requests a protocol effect. Restore committed client regions when the rule no longer applies; leave descendants independent. Cull zero-alpha blur nodes before filtering.
+---
+ docs/user/appearance.md                       |  2 ++
+ src/scene/surface_blur.cpp                    | 13 +++++++------
+ umbrielfx/include/umbrielfx/types/wlr_scene.h |  2 ++
+ umbrielfx/types/scene/subsurface_tree.c       | 15 ++++++++++++++-
+ umbrielfx/types/scene/wlr_scene.c             |  2 ++
+ 5 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/docs/user/appearance.md b/docs/user/appearance.md
+index 5069964..a772d0f 100644
+--- a/docs/user/appearance.md
++++ b/docs/user/appearance.md
+@@ -264,6 +264,8 @@ saturation = 1.1
+ 
+ `enabled` is the master switch. Clients can opt in with `ext-background-effect-v1`: a committed region blurs the live content immediately behind that part of the surface, including behind a popup or subsurface. No matching rule is required. Disabling blur, or setting `passes` or `radius` to zero, withdraws the blur capability and stops drawing client effects until it is enabled again. [Window rules](window-rules.md) and [layer rules](layer-rules.md) can independently force blur for content that does not request it.
+ 
++When a rule draws blur for a surface, its geometry and blur settings take precedence over that surface's client region. Requests on other surfaces, including subsurfaces and popups, remain independent. When the rule stops drawing blur, the latest committed client region applies again.
++
+ | Key          | Default | Description                                                    |
+ | ------------ | ------- | -------------------------------------------------------------- |
+ | `enabled`    | `true`  | Enable blur rendering.                                         |
+diff --git a/src/scene/surface_blur.cpp b/src/scene/surface_blur.cpp
+index 1c4d9f1..1392ea6 100644
+--- a/src/scene/surface_blur.cpp
++++ b/src/scene/surface_blur.cpp
+@@ -52,9 +52,7 @@ namespace umbriel {
+     wlr_box drawBox = nodeBox;
+     if (clipBox != nullptr
+         && (!wlr_box_intersection(&drawBox, &nodeBox, clipBox) || drawBox.width <= 0 || drawBox.height <= 0)) {
+-      if (m_node != nullptr) {
+-        wlr_scene_node_set_enabled(&m_node->node, false);
+-      }
++      hide();
+       return;
+     }
+     // A compositor opacity below 1 makes even a client-declared opaque surface
+@@ -66,13 +64,12 @@ namespace umbriel {
+         && drawBox.height > 0
+         && (surfaceOpacity < 1.0F || surfaceTransparent(surface, surfaceBox));
+     if (!want) {
+-      if (m_node != nullptr) {
+-        wlr_scene_node_set_enabled(&m_node->node, false);
+-      }
++      hide();
+       return;
+     }
+ 
+     if (m_node != nullptr && m_masked != (options.ignoreAlpha > 0.0F)) {
++      hide();
+       wlr_scene_node_destroy(&m_node->node);
+       m_node = nullptr;
+     }
+@@ -89,6 +86,7 @@ namespace umbriel {
+     wlr_scene_buffer* currentMask = wlr_scene_blur_get_transparency_mask_source(m_node);
+     if (maskSource != nullptr) {
+       if (currentMask != maskSource) {
++        umbrielfx_scene_buffer_set_rule_blur(currentMask, false);
+         wlr_scene_blur_set_transparency_mask_source(m_node, maskSource);
+       }
+     } else if (currentMask == nullptr) {
+@@ -97,6 +95,8 @@ namespace umbriel {
+       }
+     }
+ 
++    umbrielfx_scene_buffer_set_rule_blur(wlr_scene_blur_get_transparency_mask_source(m_node), true);
++
+     if (m_node->ignore_alpha != options.ignoreAlpha) {
+       wlr_scene_blur_set_ignore_alpha(m_node, options.ignoreAlpha);
+     }
+@@ -165,6 +165,7 @@ namespace umbriel {
+   void SurfaceBlur::hide() {
+     if (m_node != nullptr) {
+       wlr_scene_node_set_enabled(&m_node->node, false);
++      umbrielfx_scene_buffer_set_rule_blur(wlr_scene_blur_get_transparency_mask_source(m_node), false);
+     }
+   }
+ 
+diff --git a/umbrielfx/include/umbrielfx/types/wlr_scene.h b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+index 41f8c7e..23a6c65 100644
+--- a/umbrielfx/include/umbrielfx/types/wlr_scene.h
++++ b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+@@ -600,6 +600,8 @@ void wlr_scene_set_color_manager_v1(struct wlr_scene* scene, struct wlr_color_ma
+ /** Enable committed client blur regions in this scene, including already mapped surfaces.
+  * Off by default: isolated toplevel captures must not composite a backdrop. */
+ void umbrielfx_scene_set_background_blur_enabled(struct wlr_scene* scene, bool enabled);
++/** An active geometric rule replaces client blur on this scene surface only. */
++void umbrielfx_scene_buffer_set_rule_blur(struct wlr_scene_buffer* buffer, bool active);
+ 
+ /**
+  * Add a node displaying nothing but its children.
+diff --git a/umbrielfx/types/scene/subsurface_tree.c b/umbrielfx/types/scene/subsurface_tree.c
+index fdc836c..6ad94f1 100644
+--- a/umbrielfx/types/scene/subsurface_tree.c
++++ b/umbrielfx/types/scene/subsurface_tree.c
+@@ -24,6 +24,7 @@ struct wlr_scene_subsurface_tree {
+   struct wlr_scene_blur* blur;
+   struct wlr_box blur_source;
+   uint64_t blur_revision;
++  bool rule_blur;
+ 
+   struct wl_listener surface_destroy;
+   struct wl_listener surface_commit;
+@@ -116,7 +117,8 @@ static void subsurface_tree_update_blur(struct wlr_scene_subsurface_tree* tree,
+   struct wlr_scene_buffer* buffer = tree->scene_surface->buffer;
+   uint64_t revision = 0;
+   const pixman_region32_t* request = NULL;
+-  if (buffer->node.enabled && buffer->buffer != NULL && scene_node_get_root(&buffer->node)->client_background_blur) {
++  if (!tree->rule_blur && buffer->node.enabled && buffer->buffer != NULL
++      && scene_node_get_root(&buffer->node)->client_background_blur) {
+     request = umbrielfx_surface_background_blur_region(tree->surface, &revision);
+   }
+   if (request == NULL) {
+@@ -441,6 +443,17 @@ static struct wlr_scene_subsurface_tree* get_subsurface_tree_from_node(struct wl
+   return tree;
+ }
+ 
++void umbrielfx_scene_buffer_set_rule_blur(struct wlr_scene_buffer* buffer, bool active) {
++  if (buffer == NULL) {
++    return;
++  }
++  struct wlr_scene_subsurface_tree* tree = get_subsurface_tree_from_node(&buffer->node.parent->node);
++  if (tree != NULL && tree->scene_surface->buffer == buffer && tree->rule_blur != active) {
++    tree->rule_blur = active;
++    subsurface_tree_update_blur(tree, false);
++  }
++}
++
+ void scene_subsurface_tree_update_blur_shape(struct wlr_scene_buffer* buffer, bool clip_changed) {
+   struct wlr_scene_subsurface_tree* tree = get_subsurface_tree_from_node(&buffer->node.parent->node);
+   if (tree == NULL || tree->blur == NULL || tree->scene_surface->buffer != buffer) {
+diff --git a/umbrielfx/types/scene/wlr_scene.c b/umbrielfx/types/scene/wlr_scene.c
+index 59f3276..19b3e0d 100644
+--- a/umbrielfx/types/scene/wlr_scene.c
++++ b/umbrielfx/types/scene/wlr_scene.c
+@@ -5482,6 +5482,8 @@ static bool scene_node_invisible(struct wlr_scene_node* node) {
+     struct wlr_scene_buffer* buffer = wlr_scene_buffer_from_node(node);
+ 
+     return buffer->buffer == NULL && buffer->texture == NULL;
++  } else if (node->type == WLR_SCENE_NODE_BLUR) {
++    return wlr_scene_blur_from_node(node)->alpha == 0.f;
+   } else if (node->type == WLR_SCENE_NODE_SHADOW) {
+     struct wlr_scene_shadow* shadow = wlr_scene_shadow_from_node(node);
+ 
+-- 
+2.56.0
+

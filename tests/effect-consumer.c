@@ -19,10 +19,7 @@
 #include "effect-scene.h"
 
 enum { SLOTS = 3, PITCH = (EFFECT_WIDTH * 4 + 64) & ~63, BYTES = PITCH * EFFECT_HEIGHT };
-static bool active;
-static void connected(void *unused) { (void)unused; active = true; }
 static void die(const char *s) { fprintf(stderr, "effect-consumer: %s\n", s); exit(1); }
-static void lost(void *unused) { (void)unused; die("lost Anland producer during test"); }
 static void syserr(const char *s) { perror(s); exit(1); }
 static int64_t now_ms(void) {
     struct timespec t;
@@ -35,7 +32,8 @@ static void cpu_sync(int fd, uint64_t flags) {
         if (errno != EINTR && errno != EAGAIN) syserr("DMA_BUF_IOCTL_SYNC");
 }
 static void wait_fence(int fd) {
-    if (fd < 0) return; /* Valid synchronous completion; transport loss invokes lost(). */
+    if (fd == -1) return; /* Valid synchronous legacy completion. */
+    if (fd < -1) die("Anland completion failed or timed out");
     struct pollfd p = { .fd = fd, .events = POLLIN };
     int n;
     do n = poll(&p, 1, 3000); while (n < 0 && errno == EINTR);
@@ -80,10 +78,51 @@ static bool gray(const uint8_t *map, int x, int y, int low, int high,
     return true;
 }
 
-static bool matches(const uint8_t *map, int epoch, bool blur, struct mismatch *why) {
+static bool stamped(const uint8_t *map, int epoch, struct mismatch *why) {
     int stamp = effect_stamp(epoch) & 255;
     for (int y = 4; y < STAMP_SIZE - 4; y++) for (int x = 4; x < STAMP_SIZE - 4; x++)
         if (!gray(map, STAMP_X + x, STAMP_Y + y, stamp - 3, stamp + 3, "stamp", why)) return false;
+    return true;
+}
+
+enum popup_phase { NO_POPUP, RULE_ONLY, RULE_CLIENT, RESTORED };
+/* Two scanlines cross the checker mean step, one in the client region and
+ * one outside. Keep the gradient itself, not merely a blurred/not-blurred bit. */
+static bool popup_matches(const uint8_t *map, enum popup_phase phase, struct mismatch *why) {
+    static uint8_t reference[2][CHILD_W - 64][3];
+    for (int row = 0; row < 2; row++) {
+        int y = CHILD_Y + (row ? 3 : 1) * CHILD_H / 4;
+        for (int i = 0; i < CHILD_W - 64; i++) {
+            int x = CHILD_X + 32 + i;
+            bool right = x >= CHILD_X + CHILD_W / 2;
+            int v = effect_pixel(x, y) & 255;
+            if (phase == RESTORED) {
+                /* Away from the step: top smooth even where the rule skipped
+                 * it, bottom sharp even where the rule used to blur it. */
+                if (abs(x - (CHILD_X + CHILD_W / 2)) < 32) continue;
+                int low = row ? v - 5 : right ? 140 : 50;
+                int high = row ? v + 5 : right ? 214 : 124;
+                if (!gray(map, x, y, low, high, "restored client region", why)) return false;
+                continue;
+            }
+            if (phase == RULE_ONLY) {
+                /* Prove the rule is active AND its mask is selective. */
+                if (!right && !gray(map, x, y, v - 4, v + 4, "rule mask hole", why)) return false;
+                if (x >= CHILD_X + 160 && !gray(map, x, y, 140, 214, "rule blur", why)) return false;
+                memcpy(reference[row][i], map + y * PITCH + x * 4, 3);
+            } else for (int c = 0; c < 3; c++) {
+                int want = reference[row][i][c], got = map[y * PITCH + x * 4 + c];
+                if (abs(got - want) > 1) {
+                    *why = (struct mismatch){ "rule-only reference", x, y, c, got, want - 1, want + 1 };
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool matches(const uint8_t *map, bool blur, struct mismatch *why) {
 
     /* Oracle in child-local coordinates, independent of the client's region
      * operations. Walk a grid across both lobes AND their surroundings. Each
@@ -129,10 +168,10 @@ int main(int argc, char **argv) {
     close(heap);
     display_ctx *ctx;
     if (connect_to_deamon(&ctx, argv[1]) || set_screen_info(ctx, EFFECT_WIDTH, EFFECT_HEIGHT, 1, 60000) ||
-        set_fallback_callback(ctx, lost, NULL) || set_exit_fallback_callback(ctx, connected, NULL) ||
         push_dmabufs(ctx, fds, info, SLOTS)) die("Anland registration failed");
 
     bool ready = false, pending = false, blur = false, last_blur = false;
+    enum popup_phase popup = NO_POPUP;
     int epoch = 0, last_epoch = 0, streak = 0;
     int64_t deadline = now_ms() + 10000;
     struct mismatch why = { .part = "none" };
@@ -144,7 +183,10 @@ int main(int argc, char **argv) {
                 char *num;
                 if (!strncmp(line, "sharp ", 6)) { blur = false; num = line + 6; }
                 else if (!strncmp(line, "blur ", 5)) { blur = true; num = line + 5; }
-                else die("expected sharp N, blur N, or quit");
+                else if (!strncmp(line, "rule-only ", 10)) { popup = RULE_ONLY; num = line + 10; }
+                else if (!strncmp(line, "rule-client ", 12)) { popup = RULE_CLIENT; num = line + 12; }
+                else if (!strncmp(line, "restored ", 9)) { popup = RESTORED; num = line + 9; }
+                else die("unknown pixel command");
                 if (!*num || strlen(num) > 2 || num[strspn(num, "0123456789")]) die("invalid epoch");
                 epoch = atoi(num);
                 if (epoch < 1 || epoch > 31 || epoch < last_epoch || (epoch == last_epoch && blur == last_blur))
@@ -154,12 +196,12 @@ int main(int argc, char **argv) {
             }
         } else usleep(16000);
 
-        if (select_dmabuf(ctx, i)) die("select_dmabuf failed");
-        if (!active) {
+        if (select_dmabuf(ctx, i)) {
+            if (ready || errno != EAGAIN) syserr("select_dmabuf");
             if (now_ms() >= deadline) die("timed out waiting for Anland producer");
             continue;
         }
-        wait_fence(refresh_done(ctx));
+        wait_fence(refresh_done(ctx, 3000));
         if (!ready) {
             /* Keep the pointer away from the stamp and pixel samples. */
             struct InputEvent ev = { .type = INPUT_TYPE_POINTER_MOTION,
@@ -167,13 +209,17 @@ int main(int argc, char **argv) {
             if (push_input_event(ctx, &ev)) die("cannot position pointer");
             ready = true; puts("READY");
         }
-        if (!pending) continue; /* Idle still selects and completes real slots. */
+        if (!pending) {
+            if (release_dmabuf(ctx)) syserr("release_dmabuf");
+            continue;
+        }
         cpu_sync(fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-        bool match = matches(map[i], epoch, blur, &why);
+        bool match = stamped(map[i], epoch, &why) &&
+            (popup ? popup_matches(map[i], popup, &why) : matches(map[i], blur, &why));
         cpu_sync(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-        /* No assumption that the compositor repaints every pull. The backend
-         * presents its pinned last image when idle. A round trip of slots after
-         * the command must all show its stamp + geometry. For an unstamped
+        if (release_dmabuf(ctx)) syserr("release_dmabuf");
+        /* A complete round trip of slots after the command must show its
+         * stamp and geometry, even if no new scene damage arrived. For an unstamped
          * reload the previous assertion proved the opposite on every slot. */
         streak = match ? streak + 1 : 0;
         if (streak == SLOTS) {

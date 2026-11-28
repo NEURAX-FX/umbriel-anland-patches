@@ -10,13 +10,15 @@ On the build host, provide Git, CMake, pkg-config, Meson ≥1.3, Ninja, native `
 SYSROOT=/path/to/fedora-aarch64-sysroot JOBS=4 ./scripts/build-aarch64.sh
 ```
 
-The script fetches the pinned sources, builds `libdisplay_producer` and Umbriel on the host, and writes `work/dist/`. Set `WORK` to use a different build directory. Nothing is compiled or installed on the target. For a checkout that already has `display-producer.pc`, apply the patches in `series` order at the Umbriel revision in `sources.env` with `git am`, then use the normal Meson build with `-Danland=enabled`.
+The script fetches the pinned sources, builds `libdisplay_producer` and Umbriel on the host, and writes `work/dist/`. Set `WORK` to use a different build directory. Nothing is compiled or installed on the target. The [pinned Anland SDK](https://github.com/NEURAX-FX/anland/commit/d0e2769f4ba2f3f6b382de0b9ee6cde60c2e678b) supplies both the legacy transport and the optional GPU staging API; an older v5 `.pc` file alone is insufficient. If that SDK is already installed, apply `series` with `git am` at the Umbriel revision in `sources.env` and build with `-Danland=enabled`.
 
 ## Run
 
 Copy `work/dist/` to the target. For a private hardware smoke test, run `./smoke.sh "$PWD"` from that directory. It needs a working EGL/GBM render node and `/dev/dma_heap/system`. One private compositor and fullscreen Wayland client survive three successive consumers on a private daemon socket. The test checks the original `wl_output` and active workspace, held-key release on disconnect, changed pixels on the first same-size resume, and all three padded DMA-BUFs at the new geometry. It does **not** measure Android panel scanout or latency.
 
-Run `./background-effect.sh "$PWD"` to test the [Wayland background-effect protocol](https://wayland.app/protocols/ext-background-effect-v1). It compares real output slots to a checkerboard behind a transparent synchronized subsurface, including two separate blur regions, a hole, and pixels outside the surface. It also toggles blur by reloading only the private compositor's config.
+For the single-slot staging path, run `ANLAND_PANVK_ICD=/opt/panvk/current/lib64/libvulkan_panfrost.so ./smoke.sh "$PWD" --gpu-staging` in the same Zink/PanVK graphics environment. The test requires a vgem `card1` to create a manually gated sync_file on a **separate** private buffer. It checks callback-only frames, changed pixels, and fence ordering on the dma-heap slot; it refuses a legacy fallback.
+
+Run `./background-effect.sh "$PWD"` to check the [Wayland background-effect protocol](https://wayland.app/protocols/ext-background-effect-v1). It samples three rotating slots, including holes in a synchronized child's requested region and a 16×16 changing stamp. On a popup it compares an active blur rule alone to the same rule plus a client request, then removes the rule and checks the committed client region.
 
 For an actual session, have the Anland daemon and Android consumer running, and stop any producer already using that daemon. Connecting a second producer can evict the first. Use a valid private `XDG_RUNTIME_DIR` and the graphics environment normally used by the container. From the bundle directory:
 
@@ -27,6 +29,8 @@ LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 ```
 
 `WLR_BACKENDS=anland` explicitly selects the backend. Without it, normal Umbriel backend selection is unchanged. The two `ANLAND_*` values shown above are defaults. No session service, system driver, wlroots library or kernel replacement is required.
+
+For an Android consumer offering GPU staging, set `ANLAND_PANVK_ICD` to the absolute path of the patched PanVK **shared library Zink already loads**, not the Vulkan JSON manifest. This does not select a driver: an unavailable hook or missing EGL native-fence support leaves legacy mode available instead. The shipped systemd drop-in names the MT6989 path shown above. A legacy consumer does not require this variable or the hook. On attach, the compositor logs `GPU staging` or `legacy`; on detach it counts submitted draws and unchanged handoffs separately. Neither counter is a GPU utilization measurement.
 
 ### systemd user session
 
@@ -56,12 +60,18 @@ To stop, first `systemctl --user disable --now umbriel-anland.path` if enabled, 
 ## Scope
 
 - One SDR output, `ANLAND-1`. No fake monitor before the first writable slot. Once established, the output, workspace and seat survive a consumer disconnect. The backend stops sending frames, releases held input and drops the old pool and unconfirmed presentation feedback. Reconnection imports a fresh pool, repaints the current scene and applies mode changes to the existing output.
-- Umbrielfx composites the scene and software cursor. New content is blitted on the GPU into the selected slot; unchanged slots can be returned without a copy. Render completion uses a native fence, or synchronous completion when fence export is unavailable. No X11/headless capture proxy or producer CPU readback.
-- Wayland clients can request live background blur with `ext_background_effect_manager_v1` v1 without a window or layer rule. `[appearance.blur]` controls the effect: `enabled = false`, `passes = 0` or `radius = 0` removes the blur capability and stops rendering existing requests. Re-enabling restores committed regions without another client commit.
+- The selected Android DMA-BUF is the scene's output target, including the software cursor. The damage ring repairs changes since **that slot** was last used; a new pool starts with unknown contents. A current slot can be handed back without a render pass, including when a client only needs a frame callback. Effects may still need intermediate render targets: the eliminated step is the backend's unconditional full-output copy, not every internal effect pass.
+- Wayland clients can request live blur with `ext_background_effect_manager_v1` v1 without a window or layer rule. An active geometric rule on the same surface wins; the committed request remains available when the rule stops applying. Descendants are independent. `[appearance.blur]` controls capability and rendering: disabling it, `passes = 0`, or `radius = 0` stops client blur; re-enabling restores committed regions.
 - Keyboard (evdev), absolute pointer, buttons, axis and touch feed the normal wlroots input path. This patch does not bridge clipboard, Android IME, relative pointer capture, tablet, audio or camera.
-- Implements the **legacy v5 ready-eventfd transport**, not the optional Vulkan bidirectional slot-fence protocol. A consumer offering only the latter needs a legacy-compatible mode. Readiness and render completion are not physical presentation. A timestamped consumer report, when available, is associated with its submit serial; consumers without reports cannot confirm a displayed lock frame. No HDR, direct scanout, tearing or DPMS support is advertised by this backend.
+- Both legacy v5 ready-eventfd and negotiated one-slot GPU staging are supported. A staging draw queues the consumer's release fence on the producer GPU before writing and exports render completion; a no-write handoff forwards the original dependency. A staging import or sync failure retires the session instead of publishing ambiguous pixels. Only legacy permits synchronous render completion. Readiness and render completion are not physical presentation. Only a timestamped consumer report confirms presentation for its submit serial. No HDR, direct scanout, tearing or DPMS is advertised.
 
 ## Verified on MT6989
+
+Patches 0004–0006 were cross-built for AArch64 Fedora glibc and tested with Zink/PanVK on Mali-G720-Immortalis MC12. `smoke.sh` passed the three legacy pools, including disconnect, input release and rotation. `smoke.sh --gpu-staging` passed with the GPU-uncached import confirmed: a pending vgem dependency stayed pending for 100 ms on both the no-write handoff and the changed frame. The new pixels were verified after signalling it. The run recorded 21 draws and 7 unchanged handoffs while the client also requested callbacks without damage.
+
+`background-effect.sh` passed three consecutive runs with the final binary. The previous compositor failed the new popup comparison: the client requested blur where the rule's alpha mask left the checker sharp. A pre-final build also caught a rotating-slot issue on blur reload: the first slot recorded a complete repaint locally, while another slot used partial damage from before the shared target was rebuilt. Patch 0006 retains the full transition in the ring; the normal 16×16 stamp update does not require full damage. Final `umbriel` SHA-256: `39969ec6d15663c1a32984b2af59b0714a24a4ed2d6dd26cda4359cb3dacf0c0`. These private tests do not measure desktop GPU frequency, utilization, or Android panel presentation.
+
+### Earlier series
 
 The series applies to Umbriel `aee3ca28f0f3`. The compositor and both probe clients were cross-compiled on x86-64 for AArch64 with Fedora 45 and wlroots 0.20.2. On MT6989, `tests/smoke.sh` exited 0 on a private socket: the same fullscreen client and `wl_output` survived two disconnects, workspace `ANLAND-1:2` remained active, and three fresh pools displayed the expected pixels at 472×320@60, 472×320@120 and 320×472@90. The held C key was released on detach, and the first same-size resumed frame contained the client's new image. This run did not restart the production desktop or test final Android panel presentation.
 
