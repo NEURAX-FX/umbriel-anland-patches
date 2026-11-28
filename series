@@ -4,3 +4,4 @@ patches/0003-ext-background-effect-v1.patch
 patches/0004-anland-direct-slot-and-gpu-handoff.patch
 patches/0005-avoid-duplicate-background-blur.patch
 patches/0006-preserve-damage-on-composition-transition.patch
+patches/0007-anland-android-ime-text.patch

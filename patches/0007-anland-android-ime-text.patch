@@ -1,0 +1,647 @@
+From 18ca824c9e75c1839bb07488417231f4dbf65a31 Mon Sep 17 00:00:00 2001
+From: NEURAX-FX <234716687+NEURAX-FX@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 21:19:51 +0800
+Subject: [PATCH] anland: deliver Android IME text only to the focused client
+
+Decode the v5 length-delimited commit after the complete UTF-8 record arrives. Pin the edit target across partial reads and bounded delivery; discard unfinished or stale edits on detach or focus changes.
+Use text-input-v3 when enabled, even without a Linux input method. Otherwise emit balanced Unicode keys only to the focused seat client with a temporary keymap, restoring its real keymap and modifiers before continuing.
+---
+ meson.build                    |   4 +-
+ src/input/anland_text_keys.cpp | 147 +++++++++++++++++++++++++++++++++
+ src/input/text_input.cpp       |  80 +++++++++++++++++-
+ src/input/text_input.h         |   7 ++
+ src/server/anland_backend.c    |  18 +++-
+ src/server/anland_backend.h    |  11 +++
+ src/server/anland_input.c      |  54 ++++++++++--
+ src/server/anland_input.h      |   6 +-
+ src/server/server.h            |   3 +
+ 9 files changed, 313 insertions(+), 17 deletions(-)
+ create mode 100644 src/input/anland_text_keys.cpp
+
+diff --git a/meson.build b/meson.build
+index 071097f..df9542c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -944,8 +944,8 @@ if anland_dep.found()
+   )
+     error('Anland requires the display-producer SDK with GPU staging support (see sources.env)')
+   endif
+-  core_sources += files('src/server/anland_backend.c', 'src/server/anland_input.c')
+-  umbriel_core_deps += anland_dep
++  core_sources += files('src/server/anland_backend.c', 'src/server/anland_input.c', 'src/input/anland_text_keys.cpp')
++  umbriel_core_deps += [anland_dep, dependency('glib-2.0')]
+ endif
+ if lcms2_dep.found()
+   umbriel_core_deps += lcms2_dep
+diff --git a/src/input/anland_text_keys.cpp b/src/input/anland_text_keys.cpp
+new file mode 100644
+index 0000000..0671e2d
+--- /dev/null
++++ b/src/input/anland_text_keys.cpp
+@@ -0,0 +1,147 @@
++#include "server/server.h"
++#include "input/keyboard.h"
++#include "input/seat.h"
++#include "input/event_time.h"
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cstdio>
++#include <fcntl.h>
++#include <glib.h>
++#include <string>
++#include <sys/mman.h>
++#include <unistd.h>
++
++extern "C" {
++#include <wlr/types/wlr_seat.h>
++}
++
++namespace umbriel {
++  namespace {
++    constexpr size_t kBatch = 64;
++
++    xkb_keysym_t keysym(gunichar ch) {
++      switch (ch) {
++        case '\r': case '\n': return XKB_KEY_Return;
++        case '\t': return XKB_KEY_Tab;
++        case '\b': return XKB_KEY_BackSpace;
++        default: return xkb_utf32_to_keysym(ch);
++      }
++    }
++
++    // Self-contained XKB text v1: no server-side compiler, includes or user
++    // strings. Numeric keysyms also cover non-BMP characters. One level and
++    // an empty compatibility map ensure no synthetic modifier actions.
++    int makeMap(const uint32_t* codes, const xkb_keysym_t* syms, size_t count, uint32_t& size) {
++      std::string map;
++      map.reserve(256 + count * 64);
++      map = "xkb_keymap { xkb_keycodes \"anland\" { minimum=8; maximum=255;\n";
++      char row[80];
++      for (size_t i = 0; i < count; ++i) {
++        std::snprintf(row, sizeof(row), "<K%u> = %u;\n", codes[i], codes[i] + 8);
++        map += row;
++      }
++      map += "}; xkb_types \"anland\" { type \"ONE_LEVEL\" { modifiers=None; }; }; "
++             "xkb_compatibility \"anland\" {}; xkb_symbols \"anland\" {\n";
++      for (size_t i = 0; i < count; ++i) {
++        std::snprintf(row, sizeof(row), "key <K%u> { [ 0x%x ] };\n", codes[i], syms[i]);
++        map += row;
++      }
++      map += "}; };\n";
++      size = static_cast<uint32_t>(map.size() + 1);
++      int fd = memfd_create("anland-text-keys", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++      if (fd < 0) return -1;
++      size_t written = 0;
++      while (written < size) {
++        ssize_t n = write(fd, map.c_str() + written, size - written);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) break;
++        written += static_cast<size_t>(n);
++      }
++      if (written == size && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) == 0)
++        return fd;
++      close(fd);
++      return -1;
++    }
++
++    void sendMap(wlr_seat_client* client, int fd, uint32_t size) {
++      wl_resource* res;
++      wl_resource_for_each(res, &client->keyboards) {
++        if (wl_resource_get_user_data(res) == client)
++          wl_keyboard_send_keymap(res, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, size);
++      }
++    }
++  } // namespace
++
++  size_t Server::sendAnlandTextKeys(std::string_view utf8) const {
++    auto* seat = m_seat->wlr();
++    if (utf8.empty() || !seat->keyboard_state.focused_surface) return 0;
++    auto* client = seat->keyboard_state.focused_client;
++    auto* kb = wlr_seat_get_keyboard(seat);
++    if (!client || !kb || !kb->keymap || kb->keymap_fd < 0 || !kb->keymap_size || kb->keymap_size > UINT32_MAX)
++      return 0;
++    wl_resource* res;
++    bool live = false;
++    wl_resource_for_each(res, &client->keyboards) {
++      if ((live = wl_resource_get_user_data(res) == client)) break;
++    }
++    if (!live) return 0;
++
++    // wl_keyboard carries evdev codes, XKB adds eight. Prefer high codes,
++    // but don't borrow an outstanding press, even from a different keyboard.
++    std::array<bool, 248> held{};
++    for (const auto& keyboard : m_keyboards) {
++      const auto* device = keyboard->wlr();
++      if (device->num_keycodes == WLR_KEYBOARD_KEYS_CAP) return 0; // additional presses may be untracked
++      for (size_t i = 0; i < device->num_keycodes; ++i) {
++        if (auto code = device->keycodes[i]; code < held.size()) held[code] = true;
++      }
++    }
++    std::array<uint32_t, kBatch> codes;
++    size_t available = 0;
++    for (uint32_t code = 247; code > 0 && available < kBatch; --code) {
++      if (!held[code]) codes[available++] = code;
++    }
++
++    size_t consumed = 0;
++    for (size_t total = 0; consumed < utf8.size() && total < 256;) {
++      std::array<xkb_keysym_t, kBatch> syms;
++      std::array<uint32_t, 256> keys;
++      size_t distinct = 0, count = 0, next = consumed;
++      while (next < utf8.size() && total + count < keys.size()) {
++        const char* p = utf8.data() + next;
++        auto sym = keysym(g_utf8_get_char(p));
++        if (sym == XKB_KEY_NoSymbol) break;
++        auto end = syms.begin() + distinct;
++        auto it = std::find(syms.begin(), end, sym);
++        if (it == end) {
++          if (distinct == available) break;
++          syms[distinct++] = sym;
++        }
++        keys[count++] = codes[it - syms.begin()];
++        next += g_utf8_next_char(p) - p;
++      }
++      if (!count) break;
++      uint32_t size;
++      int fd = makeMap(codes.data(), syms.data(), distinct, size);
++      if (fd < 0) break;
++      // No dispatch, allocation or fallible preparation between swap and
++      // restore. The wlroots send (not notify) APIs only marshal events to
++      // live resources of the focus, with seat-client serials.
++      sendMap(client, fd, size);
++      close(fd);
++      wlr_seat_keyboard_send_modifiers(seat, nullptr);
++      for (size_t i = 0; i < count; ++i) {
++        uint32_t time = monotonicMsec();
++        wlr_seat_keyboard_send_key(seat, time, keys[i], WL_KEYBOARD_KEY_STATE_PRESSED);
++        wlr_seat_keyboard_send_key(seat, time, keys[i], WL_KEYBOARD_KEY_STATE_RELEASED);
++      }
++      sendMap(client, kb->keymap_fd, static_cast<uint32_t>(kb->keymap_size));
++      wlr_seat_keyboard_send_modifiers(seat, &kb->modifiers);
++      consumed = next;
++      total += count;
++    }
++    return consumed;
++  }
++} // namespace umbriel
+diff --git a/src/input/text_input.cpp b/src/input/text_input.cpp
+index 5496265..99ea409 100644
+--- a/src/input/text_input.cpp
++++ b/src/input/text_input.cpp
+@@ -1,4 +1,9 @@
+ #include "input/text_input.h"
++#include "umbriel_anland_config.h"
++#if UMBRIEL_HAS_ANLAND
++#include "scene/quit_confirm.h"
++#include "server/anland_backend.h"
++#endif
+ 
+ #include "input/input_capture.h"
+ #include "input/seat.h"
+@@ -45,9 +50,24 @@ namespace umbriel {
+     wl_signal_add(&m_inputMethodManager->events.new_input_method, &m_newInputMethod);
+     m_keyboardFocusChange.notify = onKeyboardFocusChange;
+     wl_signal_add(&server.seat()->wlr()->keyboard_state.events.focus_change, &m_keyboardFocusChange);
++#if UMBRIEL_HAS_ANLAND
++    m_anland = umbriel_anland_is_backend(server.backend());
++    if (m_anland) {
++      umbriel_anland_set_text_sink(server.backend(), {
++          .data = this,
++          .focus = [](void* data) { return static_cast<InputMethodRelay*>(data)->anlandTextFocus(); },
++          .commit = [](void* data, char* text, size_t size) {
++            return static_cast<InputMethodRelay*>(data)->commitAnlandText(text, size);
++          },
++      });
++    }
++#endif
+   }
+ 
+   InputMethodRelay::~InputMethodRelay() {
++#if UMBRIEL_HAS_ANLAND
++    if (m_anland) umbriel_anland_set_text_sink(m_server->backend(), {});
++#endif
+     removeListener(m_grabDestroy);
+     removeListener(m_inputMethodCommit);
+     removeListener(m_inputMethodGrabKeyboard);
+@@ -106,6 +126,7 @@ namespace umbriel {
+   void InputMethodRelay::onTextInputEnable(wl_listener* listener, void* /*data*/) {
+     TextInput* textInput;
+     textInput = wl_container_of(listener, textInput, enable);
++    textInput->enabledSinceEnter = textInput->input->focused_surface != nullptr;
+     textInput->relay->updateActiveTextInput();
+     wlr_text_input_v3_send_done(textInput->input);
+   }
+@@ -113,6 +134,13 @@ namespace umbriel {
+   void InputMethodRelay::onTextInputCommit(wl_listener* listener, void* /*data*/) {
+     TextInput* textInput;
+     textInput = wl_container_of(listener, textInput, commit);
++    // wlroots can retain current_enabled across leave/enter. Don't use the old
++    // surface's state; the client must commit again in the new focus epoch.
++    if (textInput->relay->m_anland && !textInput->enabledSinceEnter && textInput->input->current_enabled
++        && textInput->input->focused_surface != nullptr) {
++      textInput->enabledSinceEnter = true;
++      textInput->relay->updateActiveTextInput();
++    }
+     if (textInput->relay->m_activeTextInput == textInput->input) {
+       textInput->relay->sendStateToInputMethod();
+       textInput->relay->updatePopupPositions();
+@@ -122,6 +150,7 @@ namespace umbriel {
+   void InputMethodRelay::onTextInputDisable(wl_listener* listener, void* /*data*/) {
+     TextInput* textInput;
+     textInput = wl_container_of(listener, textInput, disable);
++    textInput->enabledSinceEnter = false;
+     textInput->relay->updateActiveTextInput();
+   }
+ 
+@@ -218,6 +247,9 @@ namespace umbriel {
+     }
+ 
+     m_inputMethod = inputMethod;
++    // The Android IME can keep a text-input active with no input-method-v2
++    // client. Activate a newly bound Linux input method even for that same field.
++    m_activeTextInput = nullptr;
+     m_server->refreshKeyboardLeds();
+     m_inputMethodCommit.notify = onInputMethodCommit;
+     wl_signal_add(&inputMethod->events.commit, &m_inputMethodCommit);
+@@ -309,6 +341,7 @@ namespace umbriel {
+   void InputMethodRelay::handleKeyboardFocusChange(void* data) {
+     auto* event = static_cast<wlr_seat_keyboard_focus_change_event*>(data);
+     m_focusedSurface = event->new_surface;
++    ++m_anlandFocusEpoch;
+     updateTextInputFocus();
+     updateActiveTextInput();
+   }
+@@ -316,7 +349,7 @@ namespace umbriel {
+   void InputMethodRelay::updateTextInputFocus() {
+     for (const std::unique_ptr<TextInput>& textInput : m_textInputs) {
+       wlr_surface* target = nullptr;
+-      if (m_inputMethod != nullptr
++      if ((m_inputMethod != nullptr || m_anland)
+           && m_focusedSurface != nullptr
+           && wl_resource_get_client(textInput->input->resource) == wl_resource_get_client(m_focusedSurface->resource)) {
+         target = m_focusedSurface;
+@@ -324,6 +357,7 @@ namespace umbriel {
+       if (textInput->input->focused_surface == target) {
+         continue;
+       }
++      textInput->enabledSinceEnter = false;
+       if (textInput->input->focused_surface != nullptr) {
+         wlr_text_input_v3_send_leave(textInput->input);
+       }
+@@ -335,9 +369,10 @@ namespace umbriel {
+ 
+   void InputMethodRelay::updateActiveTextInput() {
+     wlr_text_input_v3* candidate = nullptr;
+-    if (m_inputMethod != nullptr) {
++    if (m_inputMethod != nullptr || m_anland) {
+       for (const std::unique_ptr<TextInput>& textInput : m_textInputs) {
+-        if (textInput->input->focused_surface != nullptr && textInput->input->current_enabled) {
++        if (textInput->input->focused_surface != nullptr && textInput->input->current_enabled
++            && (!m_anland || textInput->enabledSinceEnter)) {
+           candidate = textInput->input;
+           break;
+         }
+@@ -356,12 +391,51 @@ namespace umbriel {
+       wlr_input_method_v2_send_done(m_inputMethod);
+     }
+     m_activeTextInput = candidate;
++    ++m_anlandFocusEpoch;
+     if (m_activeTextInput != nullptr) {
+       sendStateToInputMethod();
+       updatePopupPositions();
+     }
+   }
+ 
++#if UMBRIEL_HAS_ANLAND
++  uint64_t InputMethodRelay::anlandTextFocus() const {
++    wlr_seat* seat = m_server->seat()->wlr();
++    if (!m_focusedSurface || seat->keyboard_state.focused_surface != m_focusedSurface
++        || !seat->keyboard_state.focused_client || wlr_seat_keyboard_has_grab(seat)
++        || (m_server->inputCapture() && (m_server->inputCapture()->capabilities() & 1U))
++        || (m_server->quitConfirm() && m_server->quitConfirm()->visible())
++        || (m_server->sessionLocked() && !wlr_session_lock_surface_v1_try_from_wlr_surface(m_focusedSurface))) {
++      return 0;
++    }
++    if (m_activeTextInput) {
++      return m_activeTextInput->focused_surface == m_focusedSurface && m_activeTextInput->current_enabled
++          ? m_anlandFocusEpoch : 0;
++    }
++    // Don't bypass a Linux input method which owns the keyboard grab.
++    return (!m_server->sessionLocked() && m_inputMethod && m_inputMethod->keyboard_grab) ? 0 : m_anlandFocusEpoch;
++  }
++
++  size_t InputMethodRelay::commitAnlandText(char* text, size_t size) {
++    // The transport checked the focus cookie and validated the *whole* UTF-8
++    // record. Never deliver the same edit via both protocols or the clipboard.
++    size_t n;
++    if (m_activeTextInput) {
++      n = std::min(size, size_t{4000}); // keep each Wayland message under 4096 bytes
++      while ((static_cast<unsigned char>(text[n]) & 0xc0) == 0x80) --n;
++      char saved = text[n];
++      text[n] = '\0';
++      wlr_text_input_v3_send_commit_string(m_activeTextInput, text);
++      wlr_text_input_v3_send_done(m_activeTextInput);
++      text[n] = saved;
++    } else {
++      n = m_server->sendAnlandTextKeys({text, size});
++    }
++    if (n) m_server->notifyInputActivity();
++    return n;
++  }
++#endif
++
+   void InputMethodRelay::sendStateToInputMethod() {
+     if (m_inputMethod == nullptr || m_activeTextInput == nullptr) {
+       return;
+diff --git a/src/input/text_input.h b/src/input/text_input.h
+index 09bfba3..5b78638 100644
+--- a/src/input/text_input.h
++++ b/src/input/text_input.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <cstddef>
++#include <cstdint>
+ #include <memory>
+ #include <vector>
+ #include <wayland-server-core.h>
+@@ -40,6 +42,7 @@ namespace umbriel {
+ 
+       InputMethodRelay* relay = nullptr;
+       wlr_text_input_v3* input = nullptr;
++      bool enabledSinceEnter = false;
+       wl_listener enable{};
+       wl_listener commit{};
+       wl_listener disable{};
+@@ -86,6 +89,8 @@ namespace umbriel {
+     void sendStateToInputMethod();
+     void updatePopupPosition(Popup& popup);
+     void updatePopupPositions();
++    uint64_t anlandTextFocus() const;
++    size_t commitAnlandText(char* text, size_t size);
+ 
+     Server* m_server = nullptr;
+     wlr_text_input_manager_v3* m_textInputManager = nullptr;
+@@ -93,6 +98,8 @@ namespace umbriel {
+     wlr_input_method_v2* m_inputMethod = nullptr;
+     wlr_surface* m_focusedSurface = nullptr;
+     wlr_text_input_v3* m_activeTextInput = nullptr;
++    bool m_anland = false;
++    uint64_t m_anlandFocusEpoch = 1;
+     std::vector<std::unique_ptr<TextInput>> m_textInputs;
+     std::vector<std::unique_ptr<Popup>> m_popups;
+     wl_listener m_newTextInput{};
+diff --git a/src/server/anland_backend.c b/src/server/anland_backend.c
+index bae1f43..1d9fe43 100644
+--- a/src/server/anland_backend.c
++++ b/src/server/anland_backend.c
+@@ -43,6 +43,8 @@ struct backend {
+     struct wl_listener loop_destroy;
+     struct wl_event_source *timer, *ready_source, *data_source;
+     struct umbriel_anland_input *input;
++    struct umbriel_anland_text_sink text_sink;
++    bool text_pending;
+     display_ctx *ctx;
+     char socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
+     int drm_fd, count, target, release_fd;
+@@ -308,9 +310,11 @@ static int ready(int fd, uint32_t mask, void *data) {
+ static int input_ready(int fd, uint32_t mask, void *data) {
+     (void)fd;
+     struct backend *b = data;
+-    if (b->input && umbriel_anland_input_dispatch(b->input, b->ctx, b->width, b->height, presentation, b) < 0) {
+-        retire(b); return 0;
+-    }
++    int rc = b->input ? umbriel_anland_input_dispatch(b->input, b->ctx, b->width, b->height,
++        &b->text_sink, presentation, b) : 0;
++    if (rc < 0) { retire(b); return 0; }
++    b->text_pending = rc > 0;
++    if (b->text_pending) wl_event_source_timer_update(b->timer, 1);
+     if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) { retire(b); return 0; }
+     uint32_t w, h, fmt, hz;
+     get_screen_info(b->ctx, &w, &h, &fmt, &hz);
+@@ -324,6 +328,7 @@ static void end_session(struct backend *b) {
+     b->target = -1;
+     if (b->announced) b->output.frame_pending = true; /* only a real slot can wake it */
+     if (b->input) umbriel_anland_input_reset(b->input);
++    b->text_pending = false;
+     for (size_t i = 0; i < REPORTS; ++i) {
+         if (b->announced && b->reports[i].serial) send_report(b, b->reports[i].commit, 0);
+     }
+@@ -376,7 +381,7 @@ static int service(void *data) {
+     if (b->data_source) {
+         input_ready(-1, 0, b); /* also expires incomplete input or ancillary data */
+     }
+-    if (!b->retiring) wl_event_source_timer_update(b->timer, b->data_source ? 1000 : RETRY_MS);
++    if (!b->retiring) wl_event_source_timer_update(b->timer, b->text_pending ? 1 : (b->data_source ? 1000 : RETRY_MS));
+     return 0;
+ }
+ 
+@@ -415,6 +420,11 @@ static const struct wlr_backend_impl impl = { .start = start, .destroy = destroy
+ 
+ bool umbriel_anland_is_backend(struct wlr_backend *base) { return base && base->impl == &impl; }
+ 
++void umbriel_anland_set_text_sink(struct wlr_backend *base, struct umbriel_anland_text_sink sink) {
++    struct backend *b = wl_container_of(base, b, base);
++    b->text_sink = sink;
++}
++
+ void umbriel_anland_set_renderer(struct wlr_backend *base, struct wlr_renderer *renderer) {
+     struct backend *b = wl_container_of(base, b, base);
+     b->allow_staging = fx_renderer_supports_staging(renderer);
+diff --git a/src/server/anland_backend.h b/src/server/anland_backend.h
+index bfa2d8b..74d1eae 100644
+--- a/src/server/anland_backend.h
++++ b/src/server/anland_backend.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ #include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -14,6 +16,15 @@ struct wlr_scene_output_state_options;
+ struct wlr_backend *umbriel_anland_backend_create(struct wl_event_loop *loop);
+ bool umbriel_anland_is_backend(struct wlr_backend *backend);
+ void umbriel_anland_set_renderer(struct wlr_backend *backend, struct wlr_renderer *renderer);
++/* Wayland thread only. A nonzero focus cookie identifies one edit target.
++ * commit consumes a UTF-8 prefix (or returns zero to discard); text[size]
++ * is NUL. A changed cookie invalidates even an incomplete wire record. */
++struct umbriel_anland_text_sink {
++    void *data;
++    uint64_t (*focus)(void *data);
++    size_t (*commit)(void *data, char *text, size_t size);
++};
++void umbriel_anland_set_text_sink(struct wlr_backend *backend, struct umbriel_anland_text_sink sink);
+ bool umbriel_anland_submit_idle(struct wlr_scene_output *scene);
+ bool umbriel_anland_build_state(struct wlr_scene_output *scene, struct wlr_output_state *state,
+     struct wlr_scene_output_state_options *options);
+diff --git a/src/server/anland_input.c b/src/server/anland_input.c
+index 9404475..ce839bc 100644
+--- a/src/server/anland_input.c
++++ b/src/server/anland_input.c
+@@ -1,6 +1,8 @@
+ #define _POSIX_C_SOURCE 200809L
+ #include "anland_input.h"
++#include "anland_backend.h"
+ 
++#include <glib.h>
+ #include <linux/input-event-codes.h>
+ #include <math.h>
+ #include <stdlib.h>
+@@ -22,6 +24,10 @@ struct umbriel_anland_input {
+     bool touch_frame_pending;
+     bool failed;
+     uint32_t bytes_left, fds_expected;
++    uint64_t text_focus;
++    bool partial_header;
++    char short_text[256], *text;
++    uint32_t text_size, text_pos;
+ };
+ 
+ static uint32_t now_ms(void) {
+@@ -84,17 +90,26 @@ static void neutralize(struct umbriel_anland_input *s) {
+     s->touch_frame_pending = false;
+ }
+ 
++static void clear_text(struct umbriel_anland_input *s) {
++    if (s->text != s->short_text) free(s->text);
++    s->text = NULL;
++    s->text_size = s->text_pos = 0;
++}
++
+ /* The seat outlives the stream. Never carry a held key, touch contact or
+  * partially received extension payload into the next consumer session. */
+ void umbriel_anland_input_reset(struct umbriel_anland_input *s) {
+     neutralize(s);
++    clear_text(s);
++    s->partial_header = false;
++    s->text_focus = 0;
+     s->bytes_left = s->fds_expected = 0;
+     s->failed = false;
+ }
+ 
+ void umbriel_anland_input_destroy(struct umbriel_anland_input *s) {
+     if (!s) return;
+-    neutralize(s);
++    umbriel_anland_input_reset(s);
+     wlr_touch_finish(&s->touch);
+     wlr_pointer_finish(&s->pointer);
+     wlr_keyboard_finish(&s->keyboard);
+@@ -190,18 +205,36 @@ static void handle_input(struct umbriel_anland_input *s, const struct InputEvent
+ }
+ 
+ int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *ctx,
+-        uint32_t width, uint32_t height, umbriel_anland_presentation_fn presentation, void *data) {
++        uint32_t width, uint32_t height, const struct umbriel_anland_text_sink *sink,
++        umbriel_anland_presentation_fn presentation, void *data) {
+     if (!s || !ctx || s->failed) return -1;
+     if (is_fallback(ctx)) goto lost;
+     for (unsigned i = 0; i < BATCH; ++i) {
+         int rc;
+-        if (s->bytes_left) {
++        if (s->text && !s->bytes_left) {
++            /* Bound the events queued to a slow client in one dispatch. Keep
++             * subsequent records in wire order and recheck the target on resume. */
++            size_t left = s->text_size - s->text_pos, n = 0;
++            if (sink->focus && s->text_focus == sink->focus(sink->data))
++                n = sink->commit(sink->data, s->text + s->text_pos, left);
++            if (n && n < left) { s->text_pos += n; return 1; }
++            clear_text(s);
++            continue;
++        } else if (s->bytes_left) {
+             /* Raw bytes (no secondary header). Retry an identical chunk size
+              * until display-producer completes its context-owned partial read. */
+             char scratch[4096];
+             size_t n = s->bytes_left < sizeof(scratch) ? s->bytes_left : sizeof(scratch);
+-            rc = poll_input_event_extend_data(ctx, scratch, n, 0);
+-            if (rc > 0) s->bytes_left -= n;
++            if (s->text) n = s->text_size; /* SDK owns partial reads until complete */
++            rc = poll_input_event_extend_data(ctx, s->text ? s->text : scratch, n, 0);
++            if (rc > 0) {
++                s->bytes_left -= n;
++                if (s->text) {
++                    s->text[n] = '\0';
++                    /* Positive-length validation also rejects embedded NUL. */
++                    if (!g_utf8_validate(s->text, n, NULL)) clear_text(s);
++                }
++            }
+         } else if (s->fds_expected) {
+             int fds[MAX_FDS], count = 0;
+             rc = poll_input_event_extend_fds(ctx, fds, s->fds_expected, &count, 0);
+@@ -213,12 +246,21 @@ int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *c
+         } else {
+             struct InputEvent ev;
+             rc = poll_input_event(ctx, &ev, 0);
++            bool partial = rc == 0 && input_header_pending(ctx);
++            if (!s->partial_header && (partial || (rc > 0 && ev.type == INPUT_TYPE_TEXT_INPUT)))
++                s->text_focus = sink->focus ? sink->focus(sink->data) : 0;
++            s->partial_header = partial;
+             if (rc > 0) {
+                 switch (ev.type) {
+                 case INPUT_TYPE_CLIPBOARD:
+                 case INPUT_TYPE_TEXT_INPUT:
+                     s->bytes_left = ev.type == INPUT_TYPE_CLIPBOARD ? ev.clipboard.size : ev.text_input.size;
+                     if (s->bytes_left > MAX_BYTES) goto lost;
++                    if (ev.type == INPUT_TYPE_TEXT_INPUT && s->bytes_left && s->text_focus) {
++                        s->text_size = s->bytes_left;
++                        s->text = s->text_size < sizeof(s->short_text) ? s->short_text : malloc(s->text_size + 1);
++                        if (!s->text) goto lost;
++                    }
+                     break;
+                 case INPUT_TYPE_RESOURCE:
+                 case INPUT_TYPE_RESOURCE_INVALID:
+@@ -250,7 +292,7 @@ int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *c
+         if (rc < 0) goto lost;
+         if (!rc) break;
+     }
+-    return 0;
++    return s->text && !s->bytes_left;
+ lost:
+     s->failed = true;
+     return -1;
+diff --git a/src/server/anland_input.h b/src/server/anland_input.h
+index 81237e3..7250295 100644
+--- a/src/server/anland_input.h
++++ b/src/server/anland_input.h
+@@ -11,6 +11,7 @@ extern "C" {
+ 
+ struct wlr_backend;
+ struct umbriel_anland_input;
++struct umbriel_anland_text_sink;
+ 
+ /* One instance per logical output. Call on the backend's Wayland thread,
+  * after publishing the output. NULL output_name selects ANLAND-1. */
+@@ -21,10 +22,11 @@ void umbriel_anland_input_destroy(struct umbriel_anland_input *input);
+ 
+ /* Sole reader of ctx's input stream. Retry on readiness or a bounded timer.
+  * On -1 or external consumer loss, reset input before attaching a fresh ctx.
+- * Do not synchronously tear down input from a signal or producer callback. */
++ * A positive result needs another dispatch even without more readable bytes. */
+ typedef void (*umbriel_anland_presentation_fn)(void *data, uint64_t serial, uint64_t monotonic_ns);
+ int umbriel_anland_input_dispatch(struct umbriel_anland_input *input, display_ctx *ctx,
+-    uint32_t width, uint32_t height, umbriel_anland_presentation_fn presentation, void *data);
++    uint32_t width, uint32_t height, const struct umbriel_anland_text_sink *sink,
++    umbriel_anland_presentation_fn presentation, void *data);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/server/server.h b/src/server/server.h
+index c08c88e..053e593 100644
+--- a/src/server/server.h
++++ b/src/server/server.h
+@@ -193,6 +193,9 @@ namespace umbriel {
+     GlobalShortcuts* globalShortcuts() const { return m_globalShortcuts.get(); }
+     bool physicalInputDevice(const wlr_input_device* device) const;
+     bool keyboardKeyConsumed(wlr_keyboard* keyboard, uint32_t keycode) const;
++    // Android IME fallback when the focus has no enabled text-input-v3.
++    // Returns the UTF-8 prefix queued to that client in one event-loop turn.
++    size_t sendAnlandTextKeys(std::string_view utf8) const;
+     wlr_backend* backend() const { return m_backend; }
+     wlr_session* session() const { return m_session; }
+     wlr_renderer* renderer() const { return m_renderer; }
+-- 
+2.56.0
+

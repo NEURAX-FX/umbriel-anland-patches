@@ -8,6 +8,28 @@ work=$(realpath -m "${WORK:-$root/work}")
 jobs=${JOBS:-4}
 mkdir -p "$work"
 
+# --soft-keyboard-only updates an existing WORK/dist without touching either
+# source checkout or rebuilding the compositor, daemon, or Anland libraries.
+build_soft_keyboard() {
+    local xml="$sysroot/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml"
+    local probes="$work/probes" dest="$work/dist" cc=${CC:-aarch64-linux-gnu-gcc}
+    local flags=(--sysroot="$sysroot" -O2 -Wall -Wextra
+        "-L$sysroot/usr/lib/gcc/aarch64-redhat-linux/$($cc -dumpversion | cut -d. -f1)")
+    wayland-scanner client-header "$xml" "$probes/text-input-unstable-v3-client-protocol.h"
+    wayland-scanner private-code "$xml" "$probes/text-input-unstable-v3-protocol.c"
+    "$cc" "${flags[@]}" -I"$probes" "$root/tests/soft-keyboard-client.c" "$probes/xdg-shell-protocol.c" \
+        "$probes/text-input-unstable-v3-protocol.c" -lwayland-client -lxkbcommon -o "$dest/soft-keyboard-client"
+    "$cc" "${flags[@]}" -I"$work/anland" "$root/tests/soft-keyboard-consumer.c" \
+        -L"$work/anland-build" -ldisplay_consumer -o "$dest/soft-keyboard-consumer"
+    install -m755 "$root/tests/soft-keyboard.sh" "$dest/"
+}
+if [[ $# == 1 && $1 == --soft-keyboard-only ]]; then
+    build_soft_keyboard
+    exit 0
+elif (( $# )); then
+    echo 'usage: build-aarch64.sh [--soft-keyboard-only]' >&2; exit 2
+fi
+
 checkout() {
     local dir=$1 url=$2 rev=$3
     if [[ ! -e $dir ]]; then
@@ -119,4 +141,5 @@ flags=(--sysroot="$sysroot" -O2 -Wall -Wextra "-L$gccdir")
 "$cc" "${flags[@]}" -I"$work/anland" "$root/tests/effect-consumer.c" -L"$work/anland-build" -ldisplay_consumer -o "$out/effect-consumer"
 install -m755 "$work/anland-build/display_daemon" "$root/tests/smoke.sh" "$root/tests/background-effect.sh" "$out/"
 install -m755 "$work/anland-build/libdisplay_consumer.so" "$out/lib/"
+build_soft_keyboard
 printf 'ARM64 runtime: %s (private producer library: %s/lib)\n' "$out/umbriel" "$out"
