@@ -1,0 +1,866 @@
+From 11c076abf277c94869556faf95748a6039985d89 Mon Sep 17 00:00:00 2001
+From: NEURAX-FX <234716687+NEURAX-FX@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 13:52:02 +0800
+Subject: [PATCH] backend: present Umbriel output and route input through
+ Anland v5
+
+Opt in with -Danland=enabled and WLR_BACKENDS=anland. Leave wlroots, the kernel, existing backend selection and the Anland wire protocol unchanged.
+Publish only a real consumer output. Composite into its selected DMA-BUF, pass a native render fence, and keep readiness independent of timestamped presentation feedback.
+---
+ meson.build                                   |   8 +
+ meson_options.txt                             |   1 +
+ src/output/output.cpp                         |  10 +
+ src/server/anland_backend.c                   | 364 ++++++++++++++++++
+ src/server/anland_backend.h                   |  13 +
+ src/server/anland_input.c                     | 250 ++++++++++++
+ src/server/anland_input.h                     |  31 ++
+ src/server/backend_manager.cpp                |  18 +
+ .../include/umbrielfx/render/output_blit.h    |   9 +
+ umbrielfx/render/fx_renderer/fx_renderer.c    |  28 ++
+ 10 files changed, 732 insertions(+)
+ create mode 100644 src/server/anland_backend.c
+ create mode 100644 src/server/anland_backend.h
+ create mode 100644 src/server/anland_input.c
+ create mode 100644 src/server/anland_input.h
+ create mode 100644 umbrielfx/include/umbrielfx/render/output_blit.h
+
+diff --git a/meson.build b/meson.build
+index d780ea7..4650414 100644
+--- a/meson.build
++++ b/meson.build
+@@ -934,6 +934,14 @@ umbriel_core_deps = [
+   xcb_shape_dep,
+   xcb_randr_dep,
+ ]
++anland_dep = dependency('display-producer', version: '>=5.0.0', required: get_option('anland'))
++anland_config = configuration_data()
++anland_config.set10('UMBRIEL_HAS_ANLAND', anland_dep.found())
++configure_file(output: 'umbriel_anland_config.h', configuration: anland_config)
++if anland_dep.found()
++  core_sources += files('src/server/anland_backend.c', 'src/server/anland_input.c')
++  umbriel_core_deps += anland_dep
++endif
+ if lcms2_dep.found()
+   umbriel_core_deps += lcms2_dep
+ endif
+diff --git a/meson_options.txt b/meson_options.txt
+index 2ff2c31..285f12a 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -30,3 +30,4 @@ option(
+   value: 'auto',
+   description: 'ICC profile support: output characterization for SDR gamut mapping and client ICC image descriptions (auto: build the ICC path when lcms2 is present, else the inert fallback)',
+ )
++option('anland', type: 'feature', value: 'disabled', description: 'Build the Anland v5 display producer backend')
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index 86569dd..42864a3 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -25,6 +25,10 @@
+ #include "scene/node.h"
+ #include "scene/quit_confirm.h"
+ #include "server/color_manager.h"
++#include "umbriel_anland_config.h"
++#if UMBRIEL_HAS_ANLAND
++#include "server/anland_backend.h"
++#endif
+ #include "server/ipc.h"
+ #include "server/server.h"
+ #include "view/view.h"
+@@ -658,6 +662,12 @@ namespace umbriel {
+   }
+ 
+   bool Output::configuredDirectScanoutEnabled() const {
++#if UMBRIEL_HAS_ANLAND
++    // Anland presents the composited output, not an arbitrary fullscreen client buffer.
++    if (umbriel_anland_is_backend(m_output->backend)) {
++      return false;
++    }
++#endif
+     const OutputRule* rule = findOutputRule(config(), identity());
+     return rule == nullptr || rule->directScanout;
+   }
+diff --git a/src/server/anland_backend.c b/src/server/anland_backend.c
+new file mode 100644
+index 0000000..2300489
+--- /dev/null
++++ b/src/server/anland_backend.c
+@@ -0,0 +1,364 @@
++/* Anland v5 is a pull display: a slot belongs to Android until its ready
++ * event arrives. A commit before that event must not touch the slot. */
++#define _POSIX_C_SOURCE 200809L
++#include "anland_backend.h"
++#include "anland_input.h"
++
++#include <drm_fourcc.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++#include <umbrielfx/render/output_blit.h>
++#include <wlr/backend/interface.h>
++#include <wlr/interfaces/wlr_buffer.h>
++#include <wlr/interfaces/wlr_output.h>
++#include <wlr/render/dmabuf.h>
++#include <wlr/util/log.h>
++
++#define OUTPUT_NAME "ANLAND-1"
++enum { RETRY_MS = 250, REPORTS = 32 };
++
++struct slot {
++    struct wlr_buffer base;
++    struct wlr_dmabuf_attributes attrs;
++    uint64_t contents;
++};
++
++struct report {
++    uint64_t serial;
++    uint32_t commit;
++};
++
++struct backend {
++    struct wlr_backend base;
++    struct wlr_output output;
++    struct wl_event_loop *loop;
++    struct wl_listener loop_destroy;
++    struct wl_event_source *timer, *ready_source, *data_source;
++    struct umbriel_anland_input *input;
++    display_ctx *ctx;
++    char socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
++    int drm_fd, count, target;
++    uint32_t width, height, refresh;
++    bool announced, retiring;
++    struct slot *slots[MAX_BUFS];
++    struct wlr_buffer *last; /* pin the composed image until its replacement */
++    uint64_t revision, serial;
++    struct report reports[REPORTS];
++};
++
++static struct backend *from_output(struct wlr_output *output) {
++    struct backend *b = wl_container_of(output, b, output);
++    return b;
++}
++
++static void remove_source(struct wl_event_source **src) {
++    if (*src) wl_event_source_remove(*src);
++    *src = NULL;
++}
++
++/* May be called by the transport while closing borrowed fds. Do not destroy
++ * the output or re-enter display-producer from inside an output commit. */
++static void retire(void *data) {
++    struct backend *b = data;
++    b->retiring = true;
++    remove_source(&b->data_source);
++    remove_source(&b->ready_source);
++    wl_event_source_timer_update(b->timer, 1);
++}
++
++static bool slot_attrs(struct wlr_buffer *base, struct wlr_dmabuf_attributes *attrs) {
++    struct slot *s = wl_container_of(base, s, base);
++    *attrs = s->attrs;
++    return true;
++}
++
++static void slot_destroy(struct wlr_buffer *base) {
++    struct slot *s = wl_container_of(base, s, base);
++    wlr_buffer_finish(base);
++    close(s->attrs.fd[0]);
++    free(s);
++}
++
++static const struct wlr_buffer_impl slot_impl = { .get_dmabuf = slot_attrs, .destroy = slot_destroy };
++
++static bool import_pool(struct backend *b) {
++    b->count = get_buf_count(b->ctx);
++    if (b->count < 1 || b->count > MAX_BUFS) return false;
++    for (int i = 0; i < b->count; ++i) {
++        struct buf_info info;
++        if (get_dmabuf_info_at(b->ctx, i, &info) != 0 || info.width != b->width ||
++            info.height != b->height || info.stride < (uint64_t)b->width * 4) return false;
++        uint32_t format;
++        switch (info.format) {
++        case 1: format = DRM_FORMAT_ABGR8888; break; /* HAL RGBA */
++        case 2: format = DRM_FORMAT_XBGR8888; break;
++        case 5: format = DRM_FORMAT_ARGB8888; break;
++        default: return false;
++        }
++        int fd = fcntl(get_dmabuf_fd_at(b->ctx, i), F_DUPFD_CLOEXEC, 0);
++        if (fd < 0) return false;
++        struct slot *s = calloc(1, sizeof(*s));
++        if (!s) { close(fd); return false; }
++        s->attrs = (struct wlr_dmabuf_attributes){ .width = b->width, .height = b->height,
++            .format = format, .modifier = info.modifier, .n_planes = 1, .fd = {fd},
++            .stride = {info.stride}, .offset = {info.offset} };
++        wlr_buffer_init(&s->base, &slot_impl, b->width, b->height);
++        b->slots[i] = s;
++    }
++    return true;
++}
++
++static void send_report(struct backend *b, uint32_t commit, uint64_t ns) {
++    struct wlr_output_event_present ev = { .commit_seq = commit, .presented = ns != 0,
++        .when = { .tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000 } };
++    wlr_output_send_present(&b->output, &ev);
++}
++
++static void presentation(void *data, uint64_t serial, uint64_t ns) {
++    struct backend *b = data;
++    struct report *r = &b->reports[serial % REPORTS];
++    if (!serial || r->serial != serial || !b->announced) return;
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    if (ns > (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec) ns = 0;
++    r->serial = 0;
++    send_report(b, r->commit, ns);
++}
++
++/* A ready token, a completed render and a display timestamp are three
++ * different things. A legacy consumer never reports physical presentation. */
++static bool submit(struct backend *b, struct wlr_buffer *image, uint64_t revision, bool new_commit) {
++    if (b->retiring || is_fallback(b->ctx) || b->target < 0 ||
++        b->target != get_selected_idx_raw(b->ctx)) return false;
++    struct slot *s = b->slots[b->target];
++    int fence = -1;
++    if (s->contents != revision &&
++        !fx_renderer_blit_output_fenced(b->output.renderer, image, &s->base, &fence)) {
++        wlr_log(WLR_ERROR, "Anland: cannot blit the composed output into slot %d", b->target);
++        return false;
++    }
++    set_render_fence(b->ctx, fence); /* takes ownership, including failure */
++    if (trigger_refresh(b->ctx) != 0 || is_fallback(b->ctx)) return false;
++    s->contents = revision;
++    b->target = -1;
++    ++b->serial;
++    struct report *r = &b->reports[b->serial % REPORTS];
++    if (r->serial) send_report(b, r->commit, 0);
++    r->serial = new_commit ? b->serial : 0;
++    r->commit = b->output.commit_seq + 1;
++    return true;
++}
++
++static bool output_test(struct wlr_output *output, const struct wlr_output_state *s) {
++    struct backend *b = from_output(output);
++    if (b->retiring || (s->committed & ~(WLR_OUTPUT_STATE_BACKEND_OPTIONAL | WLR_OUTPUT_STATE_BUFFER |
++        WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE)) || s->tearing_page_flip) return false;
++    /* v5 has no power-off or mode-setting operation. Never acknowledge a
++     * power-off while Android is still showing the previous framebuffer. */
++    if ((s->committed & WLR_OUTPUT_STATE_ENABLED) && !s->enabled) return false;
++    if ((s->committed & WLR_OUTPUT_STATE_MODE) && (s->mode_type != WLR_OUTPUT_STATE_MODE_CUSTOM ||
++        s->custom_mode.width != (int)b->width || s->custom_mode.height != (int)b->height ||
++        (s->custom_mode.refresh && s->custom_mode.refresh != (int)b->refresh))) return false;
++    if ((s->committed & WLR_OUTPUT_STATE_RENDER_FORMAT) && s->render_format != DRM_FORMAT_XRGB8888) return false;
++    if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
++    return s->buffer && s->buffer->width == (int)b->width && s->buffer->height == (int)b->height &&
++        !s->buffer_src_box.width && !s->buffer_src_box.height && !s->buffer_dst_box.width && !s->buffer_dst_box.height;
++}
++
++static bool output_commit(struct wlr_output *output, const struct wlr_output_state *s) {
++    struct backend *b = from_output(output);
++    if (!output_test(output, s)) return false;
++    if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
++    if (b->target < 0) return false;
++    if (!submit(b, s->buffer, b->revision + 1, true)) { retire(b); return false; }
++    struct wlr_buffer *old = b->last;
++    b->last = wlr_buffer_lock(s->buffer);
++    wlr_buffer_unlock(old);
++    ++b->revision;
++    return true;
++}
++
++static void output_destroy(struct wlr_output *output) {
++    struct backend *b = from_output(output);
++    b->announced = false;
++    wlr_output_finish(output);
++}
++
++static const struct wlr_output_impl output_impl = { .test = output_test, .commit = output_commit, .destroy = output_destroy };
++
++static int input_ready(int fd, uint32_t mask, void *data);
++
++static int ready(int fd, uint32_t mask, void *data) {
++    struct backend *b = data;
++    eventfd_t n;
++    if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) || poll_buffer_ready(b->ctx, 0) < 0 ||
++        eventfd_read(fd, &n) < 0 || n != 1 || b->target >= 0) { retire(b); return 0; }
++    b->target = get_selected_idx_raw(b->ctx);
++    if (b->target < 0 || b->target >= b->count) { retire(b); return 0; }
++    if (!b->announced) {
++        struct wlr_output_state s;
++        wlr_output_state_init(&s);
++        wlr_output_state_set_custom_mode(&s, b->width, b->height, b->refresh);
++        wlr_output_init(&b->output, &b->base, &output_impl, b->loop, &s);
++        wlr_output_state_finish(&s);
++        wlr_output_set_name(&b->output, OUTPUT_NAME);
++        wlr_output_set_description(&b->output, "Anland Android display");
++        b->announced = true;
++        wl_signal_emit_mutable(&b->base.events.new_output, &b->output);
++        if (!b->retiring && b->output.enabled && b->last) {
++            b->input = umbriel_anland_input_create(&b->base, OUTPUT_NAME);
++            if (b->input) {
++                b->data_source = wl_event_loop_add_fd(b->loop, get_data_fd(b->ctx), WL_EVENT_READABLE, input_ready, b);
++                if (b->data_source) return 0;
++            }
++        }
++        wlr_log(WLR_ERROR, "Anland: initial output configuration failed");
++        retire(b);
++        return 0;
++    }
++    if (b->refresh && (int)b->refresh != b->output.refresh) {
++        /* Stage the refresh on a writable slot and preserve the displayed
++         * image: a bare modeset would make wlroots allocate a blank buffer. */
++        struct wlr_output_state s;
++        wlr_output_state_init(&s);
++        wlr_output_state_set_custom_mode(&s, b->width, b->height, b->refresh);
++        wlr_output_state_set_buffer(&s, b->last);
++        wlr_output_send_request_state(&b->output, &s);
++        wlr_output_state_finish(&s);
++        if (b->retiring || b->target < 0) return 0;
++    }
++    wlr_output_send_frame(&b->output);
++    /* No damage: Android still expects a completion for each selected slot.
++     * Only copy on first use or if this slot has an older revision. */
++    if (!b->retiring && b->target >= 0 && !submit(b, b->last, b->revision, false)) retire(b);
++    b->output.frame_pending = true; /* asynchronous damage waits for the next slot */
++    return 0;
++}
++
++static int input_ready(int fd, uint32_t mask, void *data) {
++    (void)fd;
++    struct backend *b = data;
++    if (b->input && umbriel_anland_input_dispatch(b->input, b->ctx, b->width, b->height, presentation, b) < 0) {
++        retire(b); return 0;
++    }
++    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) { retire(b); return 0; }
++    uint32_t w, h, fmt, hz;
++    get_screen_info(b->ctx, &w, &h, &fmt, &hz);
++    if (hz > 0 && hz <= INT_MAX) b->refresh = hz;
++    return 0;
++}
++
++static void end_session(struct backend *b) {
++    remove_source(&b->data_source);
++    remove_source(&b->ready_source);
++    umbriel_anland_input_destroy(b->input);
++    b->input = NULL;
++    if (b->announced) wlr_output_destroy(&b->output);
++    wlr_buffer_unlock(b->last);
++    b->last = NULL;
++    for (size_t i = 0; i < MAX_BUFS; ++i) {
++        if (b->slots[i]) wlr_buffer_drop(&b->slots[i]->base);
++        b->slots[i] = NULL;
++    }
++    if (b->ctx) {
++        set_pre_release_callback(b->ctx, NULL, NULL);
++        disconnect(b->ctx);
++        b->ctx = NULL;
++    }
++    b->count = 0;
++    b->target = -1;
++    b->serial = b->revision = 0;
++    memset(b->reports, 0, sizeof(b->reports));
++    b->retiring = false;
++}
++
++static int service(void *data) {
++    struct backend *b = data;
++    if (b->retiring) {
++        end_session(b);
++    } else if (!b->ready_source) {
++        if (!b->ctx && connect_to_deamon_deferred(&b->ctx, b->socket) == 0)
++            set_pre_release_callback(b->ctx, retire, b);
++        if (b->ctx && try_exit_fallback(b->ctx) == 0) {
++            uint32_t fmt;
++            get_screen_info(b->ctx, &b->width, &b->height, &fmt, &b->refresh);
++            if (!b->width || !b->height || b->width > INT_MAX || b->height > INT_MAX ||
++                b->refresh > INT_MAX || !import_pool(b)) {
++                wlr_log(WLR_ERROR, "Anland: unsupported consumer buffer pool");
++                retire(b); return 0;
++            }
++            b->ready_source = wl_event_loop_add_fd(b->loop, get_buffer_ready_fd(b->ctx), WL_EVENT_READABLE, ready, b);
++            if (!b->ready_source) { retire(b); return 0; }
++        } else if (b->ctx && (errno != EAGAIN || !is_daemon_alive(b->ctx))) {
++            retire(b); return 0;
++        }
++    } else if (poll_buffer_ready(b->ctx, 0) < 0) {
++        retire(b); return 0;
++    }
++    if (b->input) {
++        input_ready(-1, 0, b); /* also expires incomplete input or ancillary data */
++    }
++    if (!b->retiring) wl_event_source_timer_update(b->timer, b->announced ? 1000 : RETRY_MS);
++    return 0;
++}
++
++static bool start(struct wlr_backend *base) {
++    struct backend *b = wl_container_of(base, b, base);
++    b->timer = wl_event_loop_add_timer(b->loop, service, b);
++    if (!b->timer) return false;
++    wlr_log(WLR_INFO, "Anland: waiting for consumer on %s", b->socket);
++    return wl_event_source_timer_update(b->timer, 1) == 0;
++}
++
++static void destroy(struct wlr_backend *base) {
++    struct backend *b = wl_container_of(base, b, base);
++    wl_list_remove(&b->loop_destroy.link);
++    remove_source(&b->timer);
++    end_session(b);
++    wlr_backend_finish(base);
++    close(b->drm_fd);
++    free(b);
++}
++
++static void loop_destroy(struct wl_listener *listener, void *data) {
++    (void)data;
++    struct backend *b = wl_container_of(listener, b, loop_destroy);
++    wlr_backend_destroy(&b->base);
++}
++
++static int drm_fd(struct wlr_backend *base) {
++    struct backend *b = wl_container_of(base, b, base);
++    return b->drm_fd;
++}
++
++static const struct wlr_backend_impl impl = { .start = start, .destroy = destroy, .get_drm_fd = drm_fd };
++
++bool umbriel_anland_is_backend(struct wlr_backend *base) { return base && base->impl == &impl; }
++
++struct wlr_backend *umbriel_anland_backend_create(struct wl_event_loop *loop) {
++    const char *socket = getenv("ANLAND_SOCKET"), *node = getenv("ANLAND_DRM_DEVICE");
++    if (!socket) socket = "/run/display.sock";
++    if (!node) node = "/dev/dri/renderD128";
++    struct backend *b = calloc(1, sizeof(*b));
++    if (!b) return NULL;
++    if (*socket != '/' || strlen(socket) >= sizeof(b->socket)) {
++        wlr_log(WLR_ERROR, "Anland: invalid socket path"); free(b); return NULL;
++    }
++    strcpy(b->socket, socket);
++    b->drm_fd = open(node, O_RDWR | O_CLOEXEC);
++    if (b->drm_fd < 0) { wlr_log_errno(WLR_ERROR, "Anland: open %s", node); free(b); return NULL; }
++    b->loop = loop;
++    b->target = -1;
++    wlr_backend_init(&b->base, &impl);
++    b->base.buffer_caps = WLR_BUFFER_CAP_DMABUF;
++    b->loop_destroy.notify = loop_destroy;
++    wl_event_loop_add_destroy_listener(loop, &b->loop_destroy);
++    return &b->base;
++}
+diff --git a/src/server/anland_backend.h b/src/server/anland_backend.h
+new file mode 100644
+index 0000000..4ef281c
+--- /dev/null
++++ b/src/server/anland_backend.h
+@@ -0,0 +1,13 @@
++#pragma once
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct wl_event_loop;
++struct wlr_backend;
++struct wlr_backend *umbriel_anland_backend_create(struct wl_event_loop *loop);
++bool umbriel_anland_is_backend(struct wlr_backend *backend);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/server/anland_input.c b/src/server/anland_input.c
+new file mode 100644
+index 0000000..dd2538f
+--- /dev/null
++++ b/src/server/anland_input.c
+@@ -0,0 +1,250 @@
++#define _POSIX_C_SOURCE 200809L
++#include "anland_input.h"
++
++#include <linux/input-event-codes.h>
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <wlr/backend.h>
++#include <wlr/interfaces/wlr_keyboard.h>
++#include <wlr/interfaces/wlr_pointer.h>
++#include <wlr/interfaces/wlr_touch.h>
++
++enum { MAX_FDS = 64, MAX_BYTES = 1024 * 1024, BATCH = 64, TOUCH_IDS = 32 };
++
++struct umbriel_anland_input {
++    struct wlr_keyboard keyboard;
++    struct wlr_pointer pointer;
++    struct wlr_touch touch;
++    bool contacts[TOUCH_IDS]; /* Android MotionEvent pointer IDs are 0..31. */
++    bool touch_frame_pending;
++    bool failed;
++    uint32_t bytes_left, fds_expected;
++};
++
++static uint32_t now_ms(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (uint32_t)((uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
++}
++
++struct umbriel_anland_input *umbriel_anland_input_create(struct wlr_backend *backend,
++        const char *output_name) {
++    static const struct wlr_keyboard_impl keyboard_impl = { .name = "anland" };
++    static const struct wlr_pointer_impl pointer_impl = { .name = "anland" };
++    static const struct wlr_touch_impl touch_impl = { .name = "anland" };
++    if (!backend) return NULL;
++    struct umbriel_anland_input *s = calloc(1, sizeof(*s));
++    if (!s) return NULL;
++    wlr_keyboard_init(&s->keyboard, &keyboard_impl, "Anland keyboard");
++    wlr_pointer_init(&s->pointer, &pointer_impl, "Anland pointer");
++    wlr_touch_init(&s->touch, &touch_impl, "Anland touch");
++    if (!output_name) output_name = "ANLAND-1";
++    s->pointer.output_name = strdup(output_name);
++    s->touch.output_name = strdup(output_name);
++    if (!s->pointer.output_name || !s->touch.output_name) {
++        umbriel_anland_input_destroy(s);
++        return NULL;
++    }
++    wl_signal_emit_mutable(&backend->events.new_input, &s->keyboard.base);
++    wl_signal_emit_mutable(&backend->events.new_input, &s->pointer.base);
++    wl_signal_emit_mutable(&backend->events.new_input, &s->touch.base);
++    return s;
++}
++
++static void key(struct wlr_keyboard *k, uint32_t code, bool down, uint32_t time) {
++    struct wlr_keyboard_key_event e = { .keycode = code, .time_msec = time,
++        .update_state = true, .state = down ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED };
++    wlr_keyboard_notify_key(k, &e);
++}
++
++static void button(struct wlr_pointer *p, uint32_t code, bool down, uint32_t time) {
++    struct wlr_pointer_button_event e = { .pointer = p, .time_msec = time, .button = code,
++        .state = down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED };
++    wlr_pointer_notify_button(p, &e);
++    wl_signal_emit_mutable(&p->events.frame, p);
++}
++
++static void neutralize(struct umbriel_anland_input *s) {
++    uint32_t time = now_ms();
++    struct wlr_keyboard *k = &s->keyboard;
++    struct wlr_pointer *p = &s->pointer;
++    while (k->num_keycodes) key(k, k->keycodes[k->num_keycodes - 1], false, time);
++    while (p->button_count) button(p, p->buttons[p->button_count - 1], false, time);
++    for (int id = 0; id < TOUCH_IDS; ++id) {
++        if (!s->contacts[id]) continue;
++        struct wlr_touch_cancel_event e = { .touch = &s->touch, .time_msec = time, .touch_id = id };
++        s->contacts[id] = false;
++        wl_signal_emit_mutable(&s->touch.events.cancel, &e);
++        s->touch_frame_pending = true;
++    }
++    if (s->touch_frame_pending) wl_signal_emit_mutable(&s->touch.events.frame, &s->touch);
++    s->touch_frame_pending = false;
++}
++
++void umbriel_anland_input_destroy(struct umbriel_anland_input *s) {
++    if (!s) return;
++    neutralize(s);
++    wlr_touch_finish(&s->touch);
++    wlr_pointer_finish(&s->pointer);
++    wlr_keyboard_finish(&s->keyboard);
++    free(s);
++}
++
++static bool held(const uint32_t *codes, size_t count, uint32_t code) {
++    for (size_t i = 0; i < count; ++i) if (codes[i] == code) return true;
++    return false;
++}
++
++static double normalized(double coordinate, uint32_t size) {
++    if (coordinate <= 0) return 0;
++    if (coordinate >= size) return 1;
++    return coordinate / size;
++}
++
++static void handle_input(struct umbriel_anland_input *s, const struct InputEvent *ev,
++        uint32_t width, uint32_t height) {
++    struct wlr_pointer *p = &s->pointer;
++    struct wlr_keyboard *k = &s->keyboard;
++    struct wlr_touch *t = &s->touch;
++    uint32_t time = now_ms();
++    switch (ev->type) {
++    case INPUT_TYPE_KEY: {
++        int code = ev->key.keycode;
++        bool down = ev->key.action == INPUT_ACTION_DOWN;
++        if (code <= KEY_RESERVED || code > KEY_MAX || (!down && ev->key.action != INPUT_ACTION_UP)) break;
++        if (held(k->keycodes, k->num_keycodes, code) == down ||
++                (down && k->num_keycodes >= WLR_KEYBOARD_KEYS_CAP)) break;
++        key(k, code, down, time);
++        break;
++    }
++    case INPUT_TYPE_POINTER_BUTTON: {
++        uint32_t code = ev->pointer_button.button;
++        int down = ev->pointer_button.pressed;
++        if (code < BTN_MOUSE || code >= BTN_JOYSTICK || (down != 0 && down != 1)) break;
++        if (held(p->buttons, p->button_count, code) == down ||
++                (down && p->button_count >= WLR_POINTER_BUTTONS_CAP)) break;
++        button(p, code, down, time);
++        break;
++    }
++    case INPUT_TYPE_POINTER_MOTION: {
++        /* x/y are authoritative pixel coordinates; applying dx/dy too moves twice. */
++        if (!width || !height || !isfinite(ev->pointer_motion.x) || !isfinite(ev->pointer_motion.y)) break;
++        struct wlr_pointer_motion_absolute_event e = { .pointer = p, .time_msec = time,
++            .x = normalized(ev->pointer_motion.x, width), .y = normalized(ev->pointer_motion.y, height) };
++        wl_signal_emit_mutable(&p->events.motion_absolute, &e);
++        wl_signal_emit_mutable(&p->events.frame, p);
++        break;
++    }
++    case INPUT_TYPE_POINTER_AXIS: {
++        int64_t v120 = (int64_t)ev->pointer_axis.discrete * WLR_POINTER_AXIS_DISCRETE_STEP;
++        if (!isfinite(ev->pointer_axis.value) || ev->pointer_axis.axis > 1 ||
++                v120 < INT32_MIN || v120 > INT32_MAX) break;
++        struct wlr_pointer_axis_event e = { .pointer = p, .time_msec = time,
++            .orientation = ev->pointer_axis.axis ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL,
++            .source = v120 ? WL_POINTER_AXIS_SOURCE_WHEEL : WL_POINTER_AXIS_SOURCE_CONTINUOUS,
++            .relative_direction = WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL,
++            .delta = ev->pointer_axis.value, .delta_discrete = (int32_t)v120 };
++        wl_signal_emit_mutable(&p->events.axis, &e);
++        wl_signal_emit_mutable(&p->events.frame, p);
++        break;
++    }
++    case INPUT_TYPE_TOUCH: {
++        int id = ev->touch.pointer_id;
++        if (id < 0 || id >= TOUCH_IDS) break;
++        if (ev->touch.action == INPUT_ACTION_UP) {
++            if (!s->contacts[id]) break;
++            s->contacts[id] = false;
++            struct wlr_touch_up_event e = { .touch = t, .time_msec = time, .touch_id = id };
++            wl_signal_emit_mutable(&t->events.up, &e);
++        } else {
++            if (!width || !height || !isfinite(ev->touch.x) || !isfinite(ev->touch.y)) break;
++            double x = normalized(ev->touch.x, width), y = normalized(ev->touch.y, height);
++            if (ev->touch.action == INPUT_ACTION_DOWN && !s->contacts[id]) {
++                s->contacts[id] = true;
++                struct wlr_touch_down_event e = { .touch = t, .time_msec = time, .touch_id = id, .x = x, .y = y };
++                wl_signal_emit_mutable(&t->events.down, &e);
++            } else if (ev->touch.action == INPUT_ACTION_MOVE && s->contacts[id]) {
++                struct wlr_touch_motion_event e = { .touch = t, .time_msec = time, .touch_id = id, .x = x, .y = y };
++                wl_signal_emit_mutable(&t->events.motion, &e);
++            } else break;
++        }
++        s->touch_frame_pending = true;
++        break;
++    }
++    case INPUT_TYPE_TOUCH_FRAME:
++        wl_signal_emit_mutable(&t->events.frame, t);
++        s->touch_frame_pending = false;
++        break;
++    }
++}
++
++int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *ctx,
++        uint32_t width, uint32_t height, umbriel_anland_presentation_fn presentation, void *data) {
++    if (!s || !ctx || s->failed) return -1;
++    if (is_fallback(ctx)) goto lost;
++    for (unsigned i = 0; i < BATCH; ++i) {
++        int rc;
++        if (s->bytes_left) {
++            /* Raw bytes (no secondary header). Retry an identical chunk size
++             * until display-producer completes its context-owned partial read. */
++            char scratch[4096];
++            size_t n = s->bytes_left < sizeof(scratch) ? s->bytes_left : sizeof(scratch);
++            rc = poll_input_event_extend_data(ctx, scratch, n, 0);
++            if (rc > 0) s->bytes_left -= n;
++        } else if (s->fds_expected) {
++            int fds[MAX_FDS], count = 0;
++            rc = poll_input_event_extend_fds(ctx, fds, s->fds_expected, &count, 0);
++            if (rc > 0) {
++                for (int j = 0; j < count; ++j) close(fds[j]);
++                if ((uint32_t)count != s->fds_expected) goto lost;
++                s->fds_expected = 0;
++            }
++        } else {
++            struct InputEvent ev;
++            rc = poll_input_event(ctx, &ev, 0);
++            if (rc > 0) {
++                switch (ev.type) {
++                case INPUT_TYPE_CLIPBOARD:
++                case INPUT_TYPE_TEXT_INPUT:
++                    s->bytes_left = ev.type == INPUT_TYPE_CLIPBOARD ? ev.clipboard.size : ev.text_input.size;
++                    if (s->bytes_left > MAX_BYTES) goto lost;
++                    break;
++                case INPUT_TYPE_RESOURCE:
++                case INPUT_TYPE_RESOURCE_INVALID:
++                    s->fds_expected = ev.resource.fdnum;
++                    if (s->fds_expected > MAX_FDS) goto lost;
++                    break;
++                case INPUT_TYPE_KEY: case INPUT_TYPE_POINTER_BUTTON: case INPUT_TYPE_POINTER_AXIS:
++                case INPUT_TYPE_POINTER_MOTION: case INPUT_TYPE_TOUCH: case INPUT_TYPE_TOUCH_FRAME:
++                    handle_input(s, &ev, width, height);
++                    break;
++                /* The optional v5 frame-presentation extension is still one
++                 * fixed-size event: two packed u64s in the 16-byte union. */
++                case 17: {
++                    uint64_t report[2];
++                    _Static_assert(sizeof(report) == sizeof(ev.padding), "v5 input payload size");
++                    memcpy(report, ev.padding, sizeof(report));
++                    presentation(data, report[0], report[1]);
++                    break;
++                }
++                case INPUT_TYPE_ACTION: case INPUT_TYPE_DISPLAY_REFRESH:
++                case INPUT_TYPE_TABLET_TOOL: case INPUT_TYPE_TABLET_POSITION:
++                case INPUT_TYPE_TABLET_TILT: case INPUT_TYPE_TABLET_FRAME:
++                    break; /* Known fixed-size records with no trailing data. */
++                default:
++                    goto lost; /* Unknown trailing-data convention. */
++                }
++            }
++        }
++        if (rc < 0) goto lost;
++        if (!rc) break;
++    }
++    return 0;
++lost:
++    s->failed = true;
++    neutralize(s);
++    return -1;
++}
+diff --git a/src/server/anland_input.h b/src/server/anland_input.h
+new file mode 100644
+index 0000000..bd43674
+--- /dev/null
++++ b/src/server/anland_input.h
+@@ -0,0 +1,31 @@
++#ifndef UMBRIEL_ANLAND_INPUT_H
++#define UMBRIEL_ANLAND_INPUT_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <display_producer.h>
++
++struct wlr_backend;
++struct umbriel_anland_input;
++
++/* One instance per consumer session. Call on the backend's Wayland thread,
++ * after publishing the output. NULL output_name selects ANLAND-1. */
++struct umbriel_anland_input *umbriel_anland_input_create(struct wlr_backend *backend,
++    const char *output_name);
++void umbriel_anland_input_destroy(struct umbriel_anland_input *input);
++
++/* Sole reader of ctx's input stream. Retry on readiness or a bounded timer.
++ * On -1 or external consumer loss, discard the session and destroy input.
++ * Do not synchronously destroy input from a signal or producer callback. */
++typedef void (*umbriel_anland_presentation_fn)(void *data, uint64_t serial, uint64_t monotonic_ns);
++int umbriel_anland_input_dispatch(struct umbriel_anland_input *input, display_ctx *ctx,
++    uint32_t width, uint32_t height, umbriel_anland_presentation_fn presentation, void *data);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/src/server/backend_manager.cpp b/src/server/backend_manager.cpp
+index 1810714..7838249 100644
+--- a/src/server/backend_manager.cpp
++++ b/src/server/backend_manager.cpp
+@@ -1,4 +1,8 @@
+ #include "server/backend_manager.h"
++#include "umbriel_anland_config.h"
++#if UMBRIEL_HAS_ANLAND
++#include "server/anland_backend.h"
++#endif
+ 
+ #include "core/log.h"
+ #include "server/drm_policy.h"
+@@ -232,6 +236,15 @@ namespace umbriel {
+ 
+     [[nodiscard]] bool initializeBackend() {
+       const char* configuredBackends = std::getenv("WLR_BACKENDS");
++      if (configuredBackends != nullptr && std::string_view(configuredBackends) == "anland") {
++#if UMBRIEL_HAS_ANLAND
++        m_backend = umbriel_anland_backend_create(wl_display_get_event_loop(m_display));
++        return m_backend != nullptr;
++#else
++        kLog.error("WLR_BACKENDS=anland requires a build with -Danland=enabled");
++        return false;
++#endif
++      }
+       const DrmBackendEnvironment environment = resolveDrmBackendEnvironment(
+           configuredBackends == nullptr ? std::nullopt : std::optional<std::string_view>(configuredBackends),
+           std::getenv("WAYLAND_DISPLAY") != nullptr, std::getenv("WAYLAND_SOCKET") != nullptr,
+@@ -295,6 +308,11 @@ namespace umbriel {
+     wlr_session* session() const { return m_session; }
+ 
+     [[nodiscard]] wlr_renderer* createRenderer() {
++#if UMBRIEL_HAS_ANLAND
++      if (umbriel_anland_is_backend(m_backend)) {
++        return fx_renderer_create_with_drm_fd_gbm(wlr_backend_get_drm_fd(m_backend));
++      }
++#endif
+ #if UMBRIEL_HAS_NATIVE_DRM_POLICY
+       if (m_policyActive) {
+         const bool forceSoftware = environmentFlagEnabled("WLR_RENDERER_FORCE_SOFTWARE");
+diff --git a/umbrielfx/include/umbrielfx/render/output_blit.h b/umbrielfx/include/umbrielfx/render/output_blit.h
+new file mode 100644
+index 0000000..4abd444
+--- /dev/null
++++ b/umbrielfx/include/umbrielfx/render/output_blit.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <stdbool.h>
++struct wlr_renderer;
++struct wlr_buffer;
++
++/* Copy the composed display image, not a screencopy view. On success *fence is
++ * an owned sync_file fd, or -1 if the GPU has already completed the write. */
++bool fx_renderer_blit_output_fenced(struct wlr_renderer *renderer, struct wlr_buffer *source,
++                                    struct wlr_buffer *target, int *fence);
+diff --git a/umbrielfx/render/fx_renderer/fx_renderer.c b/umbrielfx/render/fx_renderer/fx_renderer.c
+index 3607df3..7d31918 100644
+--- a/umbrielfx/render/fx_renderer/fx_renderer.c
++++ b/umbrielfx/render/fx_renderer/fx_renderer.c
+@@ -12,6 +12,7 @@
+ #include "render/tracy.h"
+ #include "umbrielfx/render/fx_renderer/fx_offscreen_buffers.h"
+ #include "umbrielfx/render/fx_renderer/fx_renderer.h"
++#include "umbrielfx/render/output_blit.h"
+ #include "umbrielfx/render/pass.h"
+ #include "util/time.h"
+ 
+@@ -301,6 +302,33 @@ GLuint fx_renderer_get_buffer_fbo(struct wlr_renderer* wlr_renderer, struct wlr_
+   return fbo;
+ }
+ 
++bool fx_renderer_blit_output_fenced(struct wlr_renderer* wlr_renderer, struct wlr_buffer* source,
++                                    struct wlr_buffer* target, int* fence) {
++  struct fx_renderer* renderer = fx_get_renderer(wlr_renderer);
++  struct wlr_egl_context previous;
++  *fence = -1;
++  if (!wlr_egl_make_current(renderer->egl, &previous)) {
++    return false;
++  }
++  struct fx_framebuffer* src = fx_framebuffer_get_or_create(renderer, source);
++  struct fx_framebuffer* dst = fx_framebuffer_get_or_create(renderer, target);
++  bool ok = src && dst && fx_framebuffer_get_fbo(dst) &&
++      fx_framebuffer_copy(dst, src, 0, WLR_COLOR_TRANSFER_FUNCTION_GAMMA22);
++  if (ok) {
++    EGLSyncKHR sync = wlr_egl_create_sync(renderer->egl, -1);
++    if (sync != EGL_NO_SYNC_KHR) {
++      glFlush();
++      *fence = wlr_egl_dup_fence_fd(renderer->egl, sync);
++      wlr_egl_destroy_sync(renderer->egl, sync);
++    }
++    if (*fence < 0) {
++      glFinish(); // A bare render-done must mean the target is safe to read.
++    }
++  }
++  wlr_egl_restore_context(&previous);
++  return ok;
++}
++
+ static struct wlr_render_timer* fx_render_timer_create(struct wlr_renderer* wlr_renderer) {
+   struct fx_renderer* renderer = fx_get_renderer(wlr_renderer);
+   if (!renderer->exts.EXT_disjoint_timer_query) {

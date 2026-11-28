@@ -1,0 +1,120 @@
+/* Two immutable wl_shm images; change image only on a real wl_keyboard A tap. */
+#define _GNU_SOURCE
+#include <wayland-client.h>
+#include "xdg-shell-client-protocol.h"
+#include <linux/input-event-codes.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+enum { W = 472, H = 320, SIZE = 4 * W * H };
+static struct wl_compositor *compositor;
+static struct wl_shm *shm;
+static struct xdg_wm_base *wm;
+static struct wl_seat *seat;
+static struct wl_keyboard *keyboard;
+static struct wl_surface *surface;
+static struct wl_buffer *images[3];
+static int configured, phase, pressed, done;
+static void draw(void) {
+    wl_surface_attach(surface, images[phase], 0, 0);
+    wl_surface_damage(surface, 0, 0, W, H);
+    wl_surface_commit(surface);
+}
+static void make_images(void) {
+    const uint32_t rgb[] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00 };
+    int fd = memfd_create("anland-smoke", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, 3 * SIZE)) { perror("shm file"); exit(1); }
+    uint32_t *p = mmap(NULL, 3 * SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); exit(1); }
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 3 * SIZE);
+    for (int i = 0; i < 3; ++i) {
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            int q = 2 * (y >= H / 2) + (x >= W / 2);
+            p[i * W * H + y * W + x] = rgb[(q + i) % 4];
+        }
+        images[i] = wl_shm_pool_create_buffer(pool, i * SIZE, W, H, 4 * W, WL_SHM_FORMAT_XRGB8888);
+    }
+    wl_shm_pool_destroy(pool); munmap(p, 3 * SIZE); close(fd);
+}
+static void configure(void *d, struct xdg_surface *s, uint32_t serial) {
+    (void)d; xdg_surface_ack_configure(s, serial); configured = 1; draw();
+}
+static void size(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states) {
+    (void)d; (void)t; (void)states;
+    if ((w && w != W) || (h && h != H)) { fprintf(stderr, "expected %dx%d; got %dx%d\n", W,H,w,h); exit(1); }
+}
+static void closed(void *d, struct xdg_toplevel *t) { (void)d; (void)t; exit(1); }
+static void ping(void *d, struct xdg_wm_base *w, uint32_t n) { (void)d; xdg_wm_base_pong(w,n); }
+static void map(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t len) {
+    (void)d; (void)k; (void)fmt; (void)len; close(fd);
+}
+static void enter(void *d, struct wl_keyboard *k, uint32_t n, struct wl_surface *s, struct wl_array *keys) {
+    (void)d; (void)k; (void)n; (void)s; (void)keys;
+}
+static void leave(void *d, struct wl_keyboard *k, uint32_t n, struct wl_surface *s) {
+    (void)d; (void)k; (void)n; (void)s; pressed = 0;
+}
+static void mods(void *d, struct wl_keyboard *k, uint32_t n, uint32_t a, uint32_t b, uint32_t c, uint32_t g) {
+    (void)d; (void)k; (void)n; (void)a; (void)b; (void)c; (void)g;
+}
+static void key(void *d, struct wl_keyboard *k, uint32_t n, uint32_t time, uint32_t code, uint32_t state) {
+    (void)d; (void)k; (void)n; (void)time;
+    if (!configured || done || code != (phase ? KEY_B : KEY_A)) return;
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) { pressed = 1; return; }
+    if (!pressed) return;
+    pressed = 0;
+    if (!phase) { puts("KEY_A tap received"); phase = 1; draw(); }
+    else { puts("KEY_B acknowledgement received"); phase = 2; draw(); done = 1; }
+}
+static const struct wl_keyboard_listener kl = { .keymap=map,.enter=enter,.leave=leave,.key=key,.modifiers=mods };
+static void caps(void *d, struct wl_seat *s, uint32_t c) {
+    (void)d;
+    if ((c & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard) {
+        keyboard = wl_seat_get_keyboard(s); wl_keyboard_add_listener(keyboard,&kl,NULL);
+    } else if (!(c & WL_SEAT_CAPABILITY_KEYBOARD) && keyboard) {
+        wl_keyboard_destroy(keyboard); keyboard = NULL; pressed = 0;
+    }
+}
+static const struct wl_seat_listener sl = { .capabilities=caps };
+static const struct xdg_wm_base_listener wm_l = { .ping=ping };
+static void global(void *d, struct wl_registry *r, uint32_t id, const char *iface, uint32_t version) {
+    (void)d; (void)version;
+    if (!strcmp(iface,"wl_compositor")) compositor = wl_registry_bind(r,id,&wl_compositor_interface,1);
+    if (!strcmp(iface,"wl_shm")) shm = wl_registry_bind(r,id,&wl_shm_interface,1);
+    if (!strcmp(iface,"xdg_wm_base")) {
+        wm = wl_registry_bind(r,id,&xdg_wm_base_interface,1); xdg_wm_base_add_listener(wm,&wm_l,NULL);
+    }
+    if (!seat && !strcmp(iface,"wl_seat")) {
+        seat = wl_registry_bind(r,id,&wl_seat_interface,1); wl_seat_add_listener(seat,&sl,NULL);
+    }
+}
+static void removed(void *d, struct wl_registry *r, uint32_t id) { (void)d; (void)r; (void)id; }
+int main(int argc, char **argv) {
+    if (argc != 2 || argv[1][0] != '/') { fprintf(stderr,"usage: pattern /absolute/private/wayland.sock\n"); return 2; }
+    unsetenv("WAYLAND_SOCKET"); /* never use an inherited connection */
+    signal(SIGALRM,SIG_DFL); alarm(45); setvbuf(stdout,NULL,_IOLBF,0);
+    struct wl_display *disp = wl_display_connect(argv[1]);
+    if (!disp) { perror("wl_display_connect"); return 1; }
+    struct wl_registry *r = wl_display_get_registry(disp);
+    const struct wl_registry_listener rl = { global,removed };
+    wl_registry_add_listener(r,&rl,NULL);
+    if (wl_display_roundtrip(disp) < 0 || !wm || !compositor || !seat || !shm) {
+        fprintf(stderr,"missing Wayland globals or disconnected\n"); return 1;
+    }
+    make_images(); surface = wl_compositor_create_surface(compositor);
+    struct xdg_surface *s = xdg_wm_base_get_xdg_surface(wm,surface);
+    const struct xdg_surface_listener xs = { .configure=configure };
+    xdg_surface_add_listener(s,&xs,NULL);
+    struct xdg_toplevel *t = xdg_surface_get_toplevel(s);
+    const struct xdg_toplevel_listener tl = { .configure=size,.close=closed };
+    xdg_toplevel_add_listener(t,&tl,NULL); xdg_toplevel_set_title(t,"Anland smoke");
+    xdg_toplevel_set_fullscreen(t,NULL); wl_surface_commit(surface);
+    while (!done) if (wl_display_dispatch(disp) < 0) { perror("Wayland dispatch"); return 1; }
+    /* Keep the surface mapped until the consumer sees our acknowledgement. */
+    for (;;) if (wl_display_dispatch(disp) < 0) break;
+    wl_display_disconnect(disp); return 0;
+}
