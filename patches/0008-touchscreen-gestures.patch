@@ -1,0 +1,2868 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Umbriel downstream <downstream@localhost>
+Date: Sat, 28 Nov 2026 23:35:04 +0800
+Subject: [PATCH] input: recognize and arbitrate touchscreen gestures
+
+Keep ordinary contacts on the Wayland seat until a configured gesture
+claims them. Drive workspace, floating-window and overview previews from
+the active contacts and settle them on release. Exercise the recognizer,
+configuration and client-visible input and pixels.
+---
+
+diff --git a/docs/user/input.md b/docs/user/input.md
+index 988e3b6f02ae6807f26b25850235ce722b54fa7b..06246df8da4ec0c97ecbe2c58a2315dba49089ed 100644
+--- a/docs/user/input.md
++++ b/docs/user/input.md
+@@ -271,6 +271,56 @@ A touchscreen reports its output through the `WL_OUTPUT` udev property, which na
+ SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="1234", ATTRS{idProduct}=="5678", ENV{WL_OUTPUT}="DP-1"
+ ```
+ 
++#### Touchscreen gestures
++
++By default, swipe up with three fingers for the next workspace or down for the previous workspace. Starting all three fingers at the bottom edge and swiping up opens Overview. One- and two-finger input stays with applications by default.
++
++Define `[[input.touch.gestures]]` to replace the built-in list. Use `gestures = []` under `[input.touch]` to turn off recognition. Gesture tables from included files accumulate in include order, followed by the including file's tables. A later empty array clears earlier definitions. The first binding to cross its threshold wins. When several qualify in one frame, the first declared wins, so place a specific edge swipe before a general swipe with the same fingers and direction.
++
++Each binding requires `kind`, `fingers` (1–10), and `action`. Actions use the keybind action syntax, including its arguments. `threshold` accepts 1–60000, in the units below. `sensitivity` (0.1–10, default 1) multiplies measured progress before comparison, including elapsed time for a hold. Distances use logical output pixels after mapping, scaling and rotation.
++
++| `kind` | Required direction and edge | What reaches the threshold | Default |
++| --- | --- | --- | --- |
++| `swipe` | `left`, `right`, `up`, `down` | Centroid travel along the dominant axis | 48 px |
++| `edge_swipe` | `edge` of `left`, `right`, `top`, `bottom` and its inward `direction` | Same as swipe, with every finger starting within 24 px of the chosen edge on the first contact's output | 48 px |
++| `hold` | Omit `direction` and `edge` | Elapsed time since the last finger joined, with each contact within 8 px of its own initial position | 500 ms |
++| `pinch` | `in` or `out`, at least two fingers | Decrease or increase in mean distance from the centroid | 16 px |
++| `rotate` | `clockwise` or `counterclockwise`, at least two fingers | Signed rotation around the centroid, accumulated across frames | 20 degrees |
++
++Only the exact finger count matches. Adding a finger before takeover starts measurement again from the new group's current positions. Applications receive ordinary touch events up to takeover. A winner cancels the client touch stream once and owns the sequence through release. The first lift commits a motion binding that still meets its threshold. Reversing below threshold or adding a finger after takeover cancels the gesture and restores its preview. Lift all fingers to start again. A stationary hold fires once when its timer expires, even without a new motion event.
++
++For a live workspace or Overview transition, bind a directional swipe to `workspace-next`, `workspace-previous`, `overview-open` or `overview-close`. For a floating window, a directional swipe bound to `window-move-by <dx> <dy>` previews a fraction of that vector, moves the window by the configured vector on commit, and restores its position on cancellation. The example uses the focused floating window. Other discrete actions run once on commit.
++
++```toml
++[[input.touch.gestures]]
++kind = "edge_swipe"
++fingers = 3
++edge = "bottom"
++direction = "up"
++action = "overview-open"
++
++[[input.touch.gestures]]
++kind = "swipe"
++fingers = 3
++direction = "up"
++action = "workspace-next"
++
++[[input.touch.gestures]]
++kind = "swipe"
++fingers = 4
++direction = "right"
++threshold = 32
++action = "window-move-by 160 0"
++
++[[input.touch.gestures]]
++kind = "hold"
++fingers = 3
++threshold = 700
++action = "overview-open"
++```
++
++Umbriel implements this gesture vocabulary in its own input pipeline. Behavioral references were [hyprgrass (BSD-3-Clause)](https://github.com/horriblename/hyprgrass) and [wf-touch (MIT)](https://github.com/WayfireWM/wf-touch).
++
+ ### Cursor
+ 
+ ```toml
+diff --git a/examples/config.toml b/examples/config.toml
+index 8a1e09ddd4e11a097076ef80179f00d9d0c9c38a..ae705405cde12415abf2cb95510986d3e84204a3 100644
+--- a/examples/config.toml
++++ b/examples/config.toml
+@@ -177,6 +177,27 @@ numlock_toggle = true
+ # [input.touch]
+ # enabled = true
+ # map_to_output = "eDP-1"
++# gestures = [] # Disable touchscreen gestures, including the built-in three-finger bindings.
++#
++# A custom list replaces those bindings. See docs/user/input.md for thresholds and defaults.
++# [[input.touch.gestures]]
++# kind = "edge_swipe"
++# fingers = 3
++# edge = "bottom"
++# direction = "up"
++# action = "overview-open"
++#
++# [[input.touch.gestures]]
++# kind = "swipe"
++# fingers = 3
++# direction = "up"
++# action = "workspace-next"
++#
++# [[input.touch.gestures]]
++# kind = "swipe"
++# fingers = 4
++# direction = "right"
++# action = "window-move-by 160 0"
+ 
+ # ==============================================================================
+ # Global shortcut overrides use exact application and shortcut IDs.
+diff --git a/meson.build b/meson.build
+index df9542c43b0d8f2e1ad76a69a06983d4f86608e7..9689dcea7597ca67541f8b280f002d6fdec30955 100644
+--- a/meson.build
++++ b/meson.build
+@@ -728,6 +728,7 @@ pure_sources = files(
+   'src/input/lid_state.cpp',
+   'src/input/modifier_tap.cpp',
+   'src/input/swipe_tracker.cpp',
++  'src/input/touch_recognizer.cpp',
+   'src/input/keyboard_layout.cpp',
+   'src/input/keyboard_leds.cpp',
+   'src/input/keyboard_state.cpp',
+diff --git a/src/config/change.cpp b/src/config/change.cpp
+index 6d29c719e364517f21588fec3d694172debe02a9..ef6c16d08adf002894233195279e1ccb4084ba46 100644
+--- a/src/config/change.cpp
++++ b/src/config/change.cpp
+@@ -195,6 +195,9 @@ namespace umbriel {
+     for (const auto& bind : config.keybinds) {
+       add(bind);
+     }
++    for (const auto& gesture : config.input.touch.gestures) {
++      add(gesture.action);
++    }
+     for (const auto& corner : config.hotCorners.corners) {
+       if (corner.enabled && corner.action) {
+         add(*corner.action);
+diff --git a/src/config/config.h b/src/config/config.h
+index eb89c55c05ad1957cbb5e65307eb33eaf1f4c146..bb67b4f2da63a6fa550df66bc8d7f26ebe77258e 100644
+--- a/src/config/config.h
++++ b/src/config/config.h
+@@ -5,6 +5,7 @@
+ #include "config/value_parse.h"
+ #include "config/window_position.h"
+ #include "core/animation.h"
++#include "input/touch_recognizer.h"
+ #include "layout/layout.h"
+ #include "scene/ssd_frame_geometry.h"
+ 
+@@ -1296,6 +1297,7 @@ namespace umbriel {
+         bool enabled = true;
+         // empty = no static output mapping
+         std::string mapToOutput;
++        std::vector<TouchGestureBinding> gestures = defaultTouchGestures();
+         bool operator==(const Touch&) const = default;
+       } touch;
+ 
+diff --git a/src/config/config_merge.cpp b/src/config/config_merge.cpp
+index c63dfdc9037895b802926b919a1ca89bfd64d567..ec8a9f7c2b10c68c92e71fa2feb3df079d6ad7ae 100644
+--- a/src/config/config_merge.cpp
++++ b/src/config/config_merge.cpp
+@@ -389,8 +389,8 @@ namespace umbriel::configmerge {
+     }
+ 
+     // Whether every element is a table. That shape is exactly the rule collections (`[[window_rule]]`,
+-    // `[[layer_rule]]`, `[[security_context_rule]]`, `[[workspace]]`, `[[input.device]]`); nothing else in the
+-    // vocabulary holds tables in an array, so the merge cannot drift away from the readers.
++    // `[[layer_rule]]`, `[[security_context_rule]]`, `[[workspace]]`, `[[input.device]]`, `[[input.touch.gestures]]`);
++    // nothing else in the vocabulary holds tables in an array.
+     bool holdsOnlyTables(const toml::array& array) {
+       return std::ranges::all_of(array, [](const toml::node& element) { return element.is_table(); });
+     }
+diff --git a/src/config/fields.cpp b/src/config/fields.cpp
+index 1c1eb4a208412a581e5f6e00a644f23bccf27950..ea0a5de64cb7ec3d9fc5e6544728802c5004786a 100644
+--- a/src/config/fields.cpp
++++ b/src/config/fields.cpp
+@@ -107,6 +107,24 @@ namespace umbriel {
+     return effectReferenceError(loaded.effects, reference->name, reference->kind, false, constraint);
+   }
+ 
++  std::optional<Keybind> parseActionKey(const toml::node& node, const std::string& path, const Config& loaded) {
++    const auto value = node.value<std::string>();
++    if (!value) {
++      warnAt(node.source(), "{} must be a string", path);
++      return std::nullopt;
++    }
++    Keybind bind;
++    if (!parseAction(*value, bind)) {
++      warnAt(node.source(), R"(invalid {} "{}")", path, *value);
++      return std::nullopt;
++    }
++    if (const auto invalid = scratchpadSelectorError(loaded, bind).or_else([&] { return effectActionError(loaded, bind); })) {
++      warnAt(node.source(), "ignoring {} ({})", path, *invalid);
++      return std::nullopt;
++    }
++    return bind;
++  }
++
+   void addEffectReference(
+       std::vector<EffectReference>& references, std::string context,
+       const std::pair<std::string, toml::source_region>& selector, EffectKind kind, bool allowOff,
+diff --git a/src/config/fields.h b/src/config/fields.h
+index aa060fd5ca29913195e19ad786c8e319a7d96ea5..b67e0f53c9a165b7e6271ba62e8cea47897183c7 100644
+--- a/src/config/fields.h
++++ b/src/config/fields.h
+@@ -84,6 +84,7 @@ namespace umbriel {
+   std::optional<std::string> scratchpadTargetError(const Config& loaded, std::string_view name);
+   // Why an effect action may not name its preset or pool, or nullopt when it may. Effects are read first.
+   std::optional<std::string> effectActionError(const Config& loaded, const Keybind& binding);
++  std::optional<Keybind> parseActionKey(const toml::node& node, const std::string& path, const Config& loaded);
+ 
+   void addEffectReference(
+       std::vector<EffectReference>& references, std::string context,
+diff --git a/src/config/fields_general.cpp b/src/config/fields_general.cpp
+index d4fda06429c4c64120fd00f1cc1933281b19a3b9..5c607b38015b28c4bdb64907d44f4a43e642a985 100644
+--- a/src/config/fields_general.cpp
++++ b/src/config/fields_general.cpp
+@@ -257,26 +257,6 @@ namespace umbriel {
+       return fields;
+     }
+ 
+-    // A compositor action, as a keybind names it. Scratchpads it names must already be declared.
+-    std::optional<Keybind> parseActionKey(const toml::node& node, const std::string& path, const Config& loaded) {
+-      const auto value = node.value<std::string>();
+-      if (!value) {
+-        warnAt(node.source(), "{} must be a string", path);
+-        return std::nullopt;
+-      }
+-      Keybind bind;
+-      if (!parseAction(*value, bind)) {
+-        warnAt(node.source(), R"(invalid {} "{}")", path, *value);
+-        return std::nullopt;
+-      }
+-      if (const auto invalid =
+-              scratchpadSelectorError(loaded, bind).or_else([&] { return effectActionError(loaded, bind); })) {
+-        warnAt(node.source(), "ignoring {} ({})", path, *invalid);
+-        return std::nullopt;
+-      }
+-      return bind;
+-    }
+-
+     const registry::Fields<Config::HotCorners>& hotCornerFields() {
+       using Corners = Config::HotCorners;
+       using Corner = Config::HotCorner;
+diff --git a/src/config/fields_input.cpp b/src/config/fields_input.cpp
+index f2caeab57d1d4d6d3c26e650bc4f35109db7c9d7..2856f870db3834bbb3cf47a17f7854cc862dff9e 100644
+--- a/src/config/fields_input.cpp
++++ b/src/config/fields_input.cpp
+@@ -227,6 +227,91 @@ namespace umbriel {
+       return true;
+     }
+ 
++    const registry::Fields<TouchGestureBinding>& touchGestureFields() {
++      using B = TouchGestureBinding;
++      using D = TouchGestureDirection;
++      using E = TouchGestureEdge;
++      using K = TouchGestureKind;
++      using registry::choice;
++      using registry::strict;
++      // Required fields and a threshold derived from the gesture kind have no single default to publish.
++      const auto noDefault = [](registry::Field<B> field) {
++        field.describe = [describe = std::move(field.describe)](const B& b, const std::string& path,
++                                                                registry::Descriptions& out) {
++          describe(b, path, out);
++          out.back().defaultValue = nullptr;
++        };
++        return field;
++      };
++      static const registry::Fields<B> fields{
++          noDefault(strict(choice("kind", &B::kind, {{"swipe", K::Swipe}, {"edge_swipe", K::EdgeSwipe},
++                                                     {"hold", K::Hold}, {"pinch", K::Pinch}, {"rotate", K::Rotate}}))),
++          strict(choice("direction", &B::direction, {{"left", D::Left}, {"right", D::Right}, {"up", D::Up},
++                                                    {"down", D::Down}, {"in", D::In}, {"out", D::Out},
++                                                    {"clockwise", D::Clockwise}, {"counterclockwise", D::Counterclockwise}})),
++          strict(choice("edge", &B::edge, {{"left", E::Left}, {"right", E::Right}, {"top", E::Top}, {"bottom", E::Bottom}})),
++          noDefault(strict(registry::integer("fingers", 1, 10, &B::fingers))),
++          noDefault(strict(registry::real("threshold", 1.0, 60000.0, &B::threshold))),
++          strict(registry::real("sensitivity", 0.1, 10.0, &B::sensitivity)),
++          registry::checked<B>("action", registry::KeyDescription("string").withFormat("action"),
++              [](const toml::node& node, const std::string& path, B& b, registry::ReadContext& context) {
++                auto action = parseActionKey(node, path, context.loaded);
++                if (!action) {
++                  return false;
++                }
++                b.action = std::move(*action);
++                return true;
++              }),
++      };
++      return fields;
++    }
++
++    bool acceptTouchGesture(Section& keys, const toml::node& entry, TouchGestureBinding& b,
++                            Config::Input::Touch&, registry::ReadContext&, bool fieldsAccepted) {
++      using D = TouchGestureDirection;
++      using E = TouchGestureEdge;
++      using K = TouchGestureKind;
++      if (!fieldsAccepted || !keys.allKeysKnown()) {
++        return false;
++      }
++      for (const auto key : {"kind", "fingers", "action"}) {
++        if (!keys.node(key)) {
++          keys.warn(entry, std::format("{} must set {}", keys.name(), key));
++          return false;
++        }
++      }
++      if (b.kind != K::EdgeSwipe && b.edge != E::None) {
++        keys.warn(entry, std::format("{} only accepts edge for edge_swipe", keys.name()));
++        return false;
++      }
++      bool valid = false;
++      switch (b.kind) {
++      case K::Swipe:
++        valid = b.direction == D::Left || b.direction == D::Right || b.direction == D::Up || b.direction == D::Down;
++        break;
++      case K::EdgeSwipe:
++        valid = (b.edge == E::Left && b.direction == D::Right) || (b.edge == E::Right && b.direction == D::Left) ||
++                (b.edge == E::Top && b.direction == D::Down) || (b.edge == E::Bottom && b.direction == D::Up);
++        break;
++      case K::Pinch: valid = b.fingers >= 2 && (b.direction == D::In || b.direction == D::Out); break;
++      case K::Rotate: valid = b.fingers >= 2 && (b.direction == D::Clockwise || b.direction == D::Counterclockwise); break;
++      case K::Hold: valid = b.direction == D::None; break;
++      }
++      if (!valid) {
++        keys.warn(entry, std::format("ignoring {} (incompatible fingers, direction or edge for this gesture kind)", keys.name()));
++        return false;
++      }
++      if (!keys.node("threshold")) {
++        switch (b.kind) {
++        case K::Hold: b.threshold = 500; break;
++        case K::Pinch: b.threshold = 16; break;
++        case K::Rotate: b.threshold = 20; break;
++        default: break;
++        }
++      }
++      return true;
++    }
++
+     const registry::Fields<Config::Input>& inputFields() {
+       using registry::boolean;
+       using registry::Case;
+@@ -333,6 +418,12 @@ namespace umbriel {
+       };
+       static const Fields<In::Touch> touch{
+           boolean("enabled", &In::Touch::enabled),
++          registry::step<In::Touch>([](Section& keys, In::Touch& target, registry::ReadContext&) {
++            if (const auto* gestures = keys.node("gestures"); gestures && gestures->is_array()) {
++              target.gestures.clear();
++            }
++          }),
++          registry::rules("gestures", &In::Touch::gestures, touchGestureFields(), registry::Shape::Error, acceptTouchGesture),
+           text("map_to_output", &In::Touch::mapToOutput),
+       };
+       static const Fields<In::Cursor> cursor{
+diff --git a/src/input/cursor.cpp b/src/input/cursor.cpp
+index 68b9548dc52e834669b8b3d5d8af0dde35a48cf3..a76c07fa6b0cc69bc512a46d76553185323f87d9 100644
+--- a/src/input/cursor.cpp
++++ b/src/input/cursor.cpp
+@@ -1,11 +1,12 @@
+ #include "input/cursor.h"
+ 
+-#include "config/config.h"
++#include "config/store.h"
+ #include "core/log.h"
+ #include "input/event_time.h"
+ #include "input/gestures.h"
+ #include "input/input_capture.h"
+ #include "input/seat.h"
++#include "input/touch_recognizer.h"
+ #include "input/toplevel_drag.h"
+ #include "input/xcursor_matcher.h"
+ #include "layer/layer_surface.h"
+@@ -64,6 +65,12 @@ namespace umbriel {
+       return surface != nullptr && wlr_xdg_popup_try_from_wlr_surface(wlr_surface_get_root_surface(surface)) != nullptr;
+     }
+ 
++    bool touchPassthroughSurface(wlr_surface* surface, const LayerSurface* layer) {
++      return overviewPassthroughLayer(layer) || isXdgPopupSurface(surface)
++          || (surface != nullptr
++              && wlr_input_popup_surface_v2_try_from_wlr_surface(wlr_surface_get_root_surface(surface)) != nullptr);
++    }
++
+     // The tab bar slot under a layout point on that output's active workspace. A bar is compositor-drawn, so the scene
+     // hit test never reports it: what the hit test did find wins when it sits above the bar. Windows, their popups, X11
+     // menus, and top or overlay panels do; background and bottom layer surfaces, a wallpaper, lie below it.
+@@ -155,6 +162,157 @@ namespace umbriel {
+ 
+   } // namespace
+ 
++  // Device frames have no payload. Listen on the physical touch device for that boundary and keep its hardware
++  // IDs local. Only the seat IDs assigned to forwarded contacts enter wlroots' seat-wide namespace.
++  struct Cursor::TouchStream {
++    struct Contact {
++      int32_t id;
++      std::optional<int32_t> seatId;
++      const View* view; // identity only, cleared by forgetView on unmap
++    };
++
++    Cursor& cursor;
++    wlr_touch* touch;
++    wl_listener frame{}, destroy{};
++    wl_event_source* timer = nullptr;
++    std::optional<uint32_t> armed;
++    std::vector<Contact> contacts;
++    TouchRecognizer recognizer;
++    std::vector<TouchGestureBinding> bindings;
++    std::optional<uint64_t> generation;
++    wlr_output* output = nullptr; // identity resolved against the live output registry at takeover
++    Gestures::TouchAction action = Gestures::TouchAction::Unavailable;
++    uint32_t lastTime = 0;
++    bool taken = false, overviewTap = false;
++    double tapX = 0, tapY = 0, lastX = 0, lastY = 0;
++
++    TouchStream(Cursor& owner, wlr_touch* device) : cursor(owner), touch(device) {
++      frame.notify = onTouchFrame;
++      wl_signal_add(&touch->events.frame, &frame);
++      destroy.notify = onTouchDeviceDestroy;
++      wl_signal_add(&touch->base.events.destroy, &destroy);
++    }
++
++    ~TouchStream() {
++      wl_list_remove(&frame.link);
++      wl_list_remove(&destroy.link);
++      if (timer != nullptr) {
++        wl_event_source_remove(timer);
++      }
++    }
++
++    auto find(int32_t id) { return std::ranges::find(contacts, id, &Contact::id); }
++
++    wlr_touch_point* point(const Contact& contact) const {
++      return contact.seatId ? wlr_seat_touch_get_point(cursor.m_server->seat()->wlr(), *contact.seatId) : nullptr;
++    }
++
++    void syncTimer() {
++      const auto deadline = recognizer.deadline();
++      if (armed == deadline) {
++        return;
++      }
++      if (timer == nullptr) {
++        timer = wl_event_loop_add_timer(wl_display_get_event_loop(cursor.m_server->display()), onTimer, this);
++        if (timer == nullptr) {
++          return;
++        }
++      }
++      const int delay = deadline ? std::max(1, static_cast<int32_t>(*deadline - monotonicMsec())) : 0;
++      wl_event_source_timer_update(timer, delay);
++      armed = deadline;
++    }
++
++    void cancelGesture() {
++      recognizer.cancel();
++      syncTimer();
++      overviewTap = false;
++      output = nullptr;
++      if (action != Gestures::TouchAction::Unavailable) {
++        action = Gestures::TouchAction::Unavailable;
++        cursor.m_server->gestures()->endTouchAction(false, lastTime);
++      }
++    }
++
++    void cancelClients() {
++      for (const Contact& contact : contacts) {
++        if (wlr_touch_point* p = point(contact); p != nullptr && p->client != nullptr) {
++          cursor.cancelTouchClient(p->client);
++        }
++      }
++    }
++
++    bool canRecognize() const {
++      if (output == nullptr || !cursor.m_server->gestures()->touchSeatAvailable()) {
++        return false;
++      }
++      if (std::ranges::any_of(cursor.m_touchStreams, [this](const auto& other) {
++            return other.get() != this && other->action != Gestures::TouchAction::Unavailable;
++          })) {
++        return false;
++      }
++      return std::ranges::none_of(contacts, [this](const Contact& contact) {
++        if (!contact.seatId) {
++          return false;
++        }
++        const auto* p = point(contact);
++        return p == nullptr || p->surface == nullptr || !p->surface->mapped;
++      });
++    }
++
++    // Return an owned bind. Its execution may reload the config or invalidate the stream synchronously.
++    std::optional<Keybind> route(TouchRecognizer::Event event, uint32_t time) {
++      using Phase = TouchRecognizer::Phase;
++      using Action = Gestures::TouchAction;
++      if (event.phase == Phase::None) {
++        return std::nullopt;
++      }
++      Gestures& gestures = *cursor.m_server->gestures();
++      if (event.phase == Phase::Cancel || !canRecognize()) {
++        cancelGesture();
++        return std::nullopt;
++      }
++      const auto& bind = bindings[event.binding];
++      if (event.phase == Phase::Claim) {
++        auto* target = cursor.m_server->outputFromWlr(output);
++        action = target != nullptr ? gestures.beginTouchAction(bind, event.progress, time, *target) : Action::Unavailable;
++        if (action == Action::Unavailable || output == nullptr) {
++          cancelGesture();
++          return std::nullopt;
++        }
++        taken = true;
++        overviewTap = false;
++        cancelClients();
++        if (action == Action::Discrete && bind.kind == TouchGestureKind::Hold) {
++          return bind.action;
++        }
++      } else if (action != Action::Unavailable) {
++        if (!gestures.updateTouchAction(event.progress, time)) {
++          cancelGesture();
++        } else if (event.phase == Phase::End) {
++          const bool discrete = action == Action::Discrete && bind.kind != TouchGestureKind::Hold;
++          action = Action::Unavailable;
++          if (gestures.endTouchAction(true, time) && discrete) {
++            return bind.action;
++          }
++        }
++      }
++      return std::nullopt;
++    }
++
++    static int onTimer(void* data) {
++      auto* stream = static_cast<TouchStream*>(data);
++      const uint32_t now = monotonicMsec();
++      stream->armed.reset();
++      const auto bind = stream->route(stream->recognizer.timer(now), now);
++      stream->syncTimer();
++      if (bind) {
++        stream->cursor.m_server->executeAction(*bind);
++      }
++      return 0;
++    }
++  };
++
+   Cursor::Cursor(Server& server) : m_server(&server) {
+     m_cursor = wlr_cursor_create();
+     wlr_cursor_attach_output_layout(m_cursor, m_server->outputLayout());
+@@ -183,8 +341,6 @@ namespace umbriel {
+     wl_signal_add(&m_cursor->events.touch_motion, &m_touchMotion);
+     m_touchCancel.notify = onTouchCancel;
+     wl_signal_add(&m_cursor->events.touch_cancel, &m_touchCancel);
+-    m_touchFrame.notify = onTouchFrame;
+-    wl_signal_add(&m_cursor->events.touch_frame, &m_touchFrame);
+ 
+     m_tabletToolAxis.notify = onTabletToolAxis;
+     wl_signal_add(&m_cursor->events.tablet_tool_axis, &m_tabletToolAxis);
+@@ -208,6 +364,7 @@ namespace umbriel {
+   }
+ 
+   Cursor::~Cursor() {
++    m_touchStreams.clear();
+     if (m_dropZoneDwellTimer != nullptr) {
+       wl_event_source_remove(m_dropZoneDwellTimer);
+     }
+@@ -247,7 +404,6 @@ namespace umbriel {
+     wl_list_remove(&m_touchUp.link);
+     wl_list_remove(&m_touchMotion.link);
+     wl_list_remove(&m_touchCancel.link);
+-    wl_list_remove(&m_touchFrame.link);
+     wl_list_remove(&m_tabletToolAxis.link);
+     wl_list_remove(&m_tabletToolProximity.link);
+     wl_list_remove(&m_tabletToolTip.link);
+@@ -256,10 +412,18 @@ namespace umbriel {
+     wlr_xcursor_manager_destroy(m_xcursorManager);
+   }
+ 
+-  void Cursor::attachInputDevice(wlr_input_device* device) { wlr_cursor_attach_input_device(m_cursor, device); }
++  void Cursor::attachInputDevice(wlr_input_device* device) {
++    wlr_cursor_attach_input_device(m_cursor, device);
++    if (device->type == WLR_INPUT_DEVICE_TOUCH) {
++      m_touchStreams.push_back(std::make_unique<TouchStream>(*this, wlr_touch_from_input_device(device)));
++    }
++  }
+   void Cursor::resetWheelAccumulation() { m_wheelAccum[0] = m_wheelAccum[1] = 0; }
+ 
+-  void Cursor::handleDataDragStarted() { updateDataDragEdgeScroll(); }
++  void Cursor::handleDataDragStarted() {
++    cancelTouchGestures();
++    updateDataDragEdgeScroll();
++  }
+   void Cursor::handleDataDragEnded() { cancelDataDragEdgeScroll(); }
+ 
+   void Cursor::applyConfig() {
+@@ -388,7 +552,8 @@ namespace umbriel {
+     }
+   }
+ 
+-  void Cursor::handleOutputLayoutChange() const {
++  void Cursor::handleOutputLayoutChange() {
++    cancelTouchGestures();
+     m_server->effects().forgetPointerOutput();
+     forwardEffectPointer();
+   }
+@@ -1648,6 +1813,7 @@ namespace umbriel {
+ 
+   void Cursor::setInputCaptured(bool captured) {
+     if (captured) {
++      cancelTouchGestures();
+       cancelHotCorner();
+       clearPointerFocus();
+       hideCursor();
+@@ -1705,6 +1871,7 @@ namespace umbriel {
+       m_server->notifyIdleActivity();
+     }
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++      cancelTouchGestures();
+       cancelHotCorner();
+       m_server->cancelModifierTap();
+       // Any pointer press cancels the confirmation without being consumed; the
+@@ -2287,17 +2454,81 @@ namespace umbriel {
+     self->handleTouchCancel(data);
+   }
+ 
+-  void Cursor::onTouchFrame(wl_listener* listener, void* /*data*/) {
+-    Cursor* self;
+-    self = wl_container_of(listener, self, m_touchFrame);
+-    self->handleTouchFrame();
++  void Cursor::onTouchFrame(wl_listener* listener, void*) {
++    TouchStream* stream = wl_container_of(listener, stream, frame);
++    const auto bind = stream->route(stream->recognizer.frame(stream->lastTime), stream->lastTime);
++    stream->syncTimer();
++    Server* server = stream->cursor.m_server;
++    wlr_seat_touch_notify_frame(server->seat()->wlr());
++    if (bind) {
++      server->executeAction(*bind);
++    }
++  }
++
++  void Cursor::onTouchDeviceDestroy(wl_listener* listener, void*) {
++    TouchStream* stream = wl_container_of(listener, stream, destroy);
++    stream->cancelGesture();
++    stream->cancelClients();
++    std::erase_if(stream->cursor.m_touchStreams, [stream](const auto& candidate) { return candidate.get() == stream; });
++  }
++
++  Cursor::TouchStream* Cursor::touchStream(wlr_touch* touch) const {
++    const auto it = std::ranges::find_if(m_touchStreams, [touch](const auto& stream) { return stream->touch == touch; });
++    return it != m_touchStreams.end() ? it->get() : nullptr;
++  }
++
++  int32_t Cursor::allocateTouchId(int32_t id) const {
++    // A destroyed client can retire a wlroots point before the physical finger lifts. Keep that ID reserved too.
++    while (std::ranges::any_of(m_touchStreams, [id](const auto& stream) {
++      return std::ranges::any_of(stream->contacts, [id](const auto& contact) { return contact.seatId == id; });
++    }) || wlr_seat_touch_get_point(m_server->seat()->wlr(), id) != nullptr) {
++      id = id == std::numeric_limits<int32_t>::max() ? 0 : id + 1;
++    }
++    return id;
++  }
++
++  void Cursor::cancelTouchClient(wlr_seat_client* client) {
++    // wl_touch.cancel ends every point for this seat client, including fingers on other devices. Retire those
++    // routes before wlroots destroys its points. Never retain a seat client or surface across an input callback.
++    for (const auto& stream : m_touchStreams) {
++      bool affected = false;
++      for (auto& contact : stream->contacts) {
++        if (auto* point = stream->point(contact); point != nullptr && point->client == client) {
++          contact.seatId.reset();
++          affected = true;
++        }
++      }
++      if (affected && !stream->taken) {
++        stream->cancelGesture();
++      }
++    }
++    wlr_seat_touch_notify_cancel(m_server->seat()->wlr(), client);
++  }
++
++  void Cursor::cancelTouchGestures() {
++    for (const auto& stream : m_touchStreams) {
++      stream->cancelGesture();
++    }
++  }
++
++  void Cursor::cancelTouches() {
++    cancelTouchGestures();
++    for (const auto& stream : m_touchStreams) {
++      stream->cancelClients();
++      stream->contacts.clear();
++    }
+   }
+ 
+   void Cursor::handleTouchDown(void* data) {
++    auto* event = static_cast<wlr_touch_down_event*>(data);
++    TouchStream* stream = touchStream(event->touch);
++    if (stream == nullptr) {
++      return;
++    }
++    const bool captured = m_server->inputCapture() != nullptr && m_server->inputCapture()->active();
+     if (InputCapture* capture = m_server->inputCapture(); capture != nullptr) {
+       capture->suspend();
+     }
+-    auto* event = static_cast<wlr_touch_down_event*>(data);
+     m_server->notifyInputActivity();
+     m_server->cancelModifierTap();
+     m_server->remapTouches();
+@@ -2314,20 +2545,55 @@ namespace umbriel {
+     wlr_surface* surface = nullptr;
+     LayerSurface* layer = nullptr;
+     View* view = m_server->viewAt(lx, ly, &surface, &sx, &sy, &layer);
++    const bool first = stream->contacts.empty();
++    const bool direct = touchPassthroughSurface(surface, layer);
++    stream->lastTime = event->time_msec;
++    if (stream->find(event->touch_id) != stream->contacts.end()) {
++      stream->cancelGesture();
++      return;
++    }
++    if (first) {
++      stream->taken = false;
++      stream->overviewTap = false;
++      stream->output = wlr_output_layout_output_at(m_server->outputLayout(), lx, ly);
++      if (auto* output = m_server->outputFromWlr(stream->output);
++          output != nullptr && config().input.touch.enabled && !captured && !direct && stream->canRecognize()) {
++        const auto generation = configStore().generation();
++        if (stream->generation != generation) {
++          stream->bindings = config().input.touch.gestures;
++          stream->generation = generation;
++        }
++        const wlr_box box = output->layoutBox();
++        stream->recognizer.begin(stream->bindings, {double(box.x), double(box.y), double(box.width), double(box.height)});
++      } else {
++        stream->cancelGesture();
++      }
++    } else {
++      stream->overviewTap = false;
++      if (captured || direct || wlr_output_layout_output_at(m_server->outputLayout(), lx, ly) != stream->output) {
++        stream->cancelGesture();
++      }
++    }
++    stream->contacts.push_back({event->touch_id, std::nullopt, view});
++    stream->route(stream->recognizer.down(event->touch_id, lx, ly, event->time_msec), event->time_msec);
++    stream->syncTimer();
++    if (stream->taken) {
++      return;
++    }
+ 
+-    // A tap in overview activates like a left click; panels keep their touch.
++    // Wait for a single, stationary release before turning an overview touch into a click.
+     if (Overview* overview = m_server->overview();
+-        overview != nullptr && overview->active() && !m_server->sessionLocked() && !overviewPassthroughLayer(layer)) {
+-      if (overview->interactive()) {
+-        overview->handleButton(BTN_LEFT, true, lx, ly, event->time_msec);
+-        overview->handleButton(BTN_LEFT, false, lx, ly, event->time_msec);
+-      }
++        overview != nullptr && overview->active() && !m_server->sessionLocked() && !direct) {
++      stream->overviewTap = first && !captured && overview->interactive() && m_server->gestures()->touchSeatAvailable();
++      stream->tapX = stream->lastX = lx;
++      stream->tapY = stream->lastY = ly;
+       return;
+     }
+ 
+     if (!m_server->sessionLocked() && m_server->exclusiveKeyboardLayer() == nullptr) {
+       // A tap on a tab bar selects that tab, as a left click does.
+       if (const std::optional<TabHit> hit = tabBarHitAt(*m_server, lx, ly, surface, view, layer)) {
++        stream->cancelGesture();
+         if (hit->part != TabBarPart::Tab) {
+           Workspace* home = hit->tab->workspace();
+           if (View* target = home != nullptr
+@@ -2353,34 +2619,80 @@ namespace umbriel {
+           m_server->focusView(view, FocusReason::PointerPress);
+         }
+       }
+-      wlr_seat_touch_notify_down(m_server->seat()->wlr(), surface, event->time_msec, event->touch_id, sx, sy);
++      const int32_t id = allocateTouchId(event->touch_id);
++      wlr_seat* seat = m_server->seat()->wlr();
++      wlr_seat_touch_notify_down(seat, surface, event->time_msec, id, sx, sy);
++      if (wlr_seat_touch_get_point(seat, id) != nullptr) {
++        stream->contacts.back().seatId = id;
++      }
+     }
+   }
+ 
+   void Cursor::handleTouchUp(void* data) {
+     auto* event = static_cast<wlr_touch_up_event*>(data);
+     m_server->notifyIdleActivity();
+-    wlr_seat_touch_notify_up(m_server->seat()->wlr(), event->time_msec, event->touch_id);
++    TouchStream* stream = touchStream(event->touch);
++    if (stream == nullptr) {
++      return;
++    }
++    const auto contact = stream->find(event->touch_id);
++    if (contact == stream->contacts.end()) {
++      return;
++    }
++    stream->lastTime = event->time_msec;
++    const auto bind = stream->route(stream->recognizer.up(event->touch_id, event->time_msec), event->time_msec);
++    if (stream->point(*contact) != nullptr) {
++      wlr_seat_touch_notify_up(m_server->seat()->wlr(), event->time_msec, *contact->seatId);
++    }
++    const bool tap = stream->overviewTap;
++    const double x = stream->lastX, y = stream->lastY;
++    stream->contacts.erase(contact);
++    stream->cancelGesture();
++    if (tap && m_server->gestures()->touchSeatAvailable()) {
++      Overview* overview = m_server->overview();
++      wlr_surface* surface = nullptr;
++      LayerSurface* layer = nullptr;
++      double sx, sy;
++      m_server->viewAt(x, y, &surface, &sx, &sy, &layer);
++      if (overview != nullptr && overview->interactive() && !touchPassthroughSurface(surface, layer)) {
++        overview->handleButton(BTN_LEFT, true, x, y, event->time_msec);
++        overview->handleButton(BTN_LEFT, false, x, y, event->time_msec);
++      }
++    }
++    if (bind) {
++      m_server->executeAction(*bind);
++    }
+   }
+ 
+   void Cursor::handleTouchMotion(void* data) {
+     auto* event = static_cast<wlr_touch_motion_event*>(data);
+     m_server->notifyInputActivity();
+ 
+-    wlr_seat* seat = m_server->seat()->wlr();
+-    wlr_touch_point* point = wlr_seat_touch_get_point(seat, event->touch_id);
+-    if (point == nullptr) {
+-      kLog.warn("touch motion id={} has no active seat point", event->touch_id);
++    TouchStream* stream = touchStream(event->touch);
++    if (stream == nullptr) {
+       return;
+     }
+-    if (point->surface == nullptr) {
+-      kLog.warn("touch motion id={} has no target surface", event->touch_id);
++    const auto contact = stream->find(event->touch_id);
++    if (contact == stream->contacts.end()) {
+       return;
+     }
+-
+     double lx = 0;
+     double ly = 0;
+     wlr_cursor_absolute_to_layout_coords(m_cursor, &event->touch->base, event->x, event->y, &lx, &ly);
++    stream->lastTime = event->time_msec;
++    stream->route(stream->recognizer.motion(event->touch_id, lx, ly, event->time_msec), event->time_msec);
++    stream->syncTimer();
++    if (stream->overviewTap) {
++      stream->lastX = lx;
++      stream->lastY = ly;
++      if (std::hypot(lx - stream->tapX, ly - stream->tapY) > kDoubleClickSlop) {
++        stream->overviewTap = false;
++      }
++    }
++    wlr_touch_point* point = stream->point(*contact);
++    if (point == nullptr || point->surface == nullptr) {
++      return;
++    }
+ 
+     double sx = 0;
+     double sy = 0;
+@@ -2391,22 +2703,28 @@ namespace umbriel {
+       );
+       return;
+     }
+-    wlr_seat_touch_notify_motion(seat, event->time_msec, event->touch_id, sx, sy);
++    wlr_seat_touch_notify_motion(m_server->seat()->wlr(), event->time_msec, *contact->seatId, sx, sy);
+   }
+ 
+   void Cursor::handleTouchCancel(void* data) {
+     auto* event = static_cast<wlr_touch_cancel_event*>(data);
+     m_server->notifyIdleActivity();
+ 
+-    wlr_seat* seat = m_server->seat()->wlr();
+-    wlr_touch_point* point = wlr_seat_touch_get_point(seat, event->touch_id);
+-    if (point != nullptr && point->client != nullptr) {
+-      wlr_seat_touch_notify_cancel(seat, point->client);
++    TouchStream* stream = touchStream(event->touch);
++    if (stream == nullptr) {
++      return;
++    }
++    stream->lastTime = event->time_msec;
++    stream->cancelGesture();
++    const auto contact = stream->find(event->touch_id);
++    if (contact != stream->contacts.end()) {
++      if (auto* point = stream->point(*contact); point != nullptr && point->client != nullptr) {
++        cancelTouchClient(point->client);
++      }
++      stream->contacts.erase(contact);
+     }
+   }
+ 
+-  void Cursor::handleTouchFrame() { wlr_seat_touch_notify_frame(m_server->seat()->wlr()); }
+-
+   void Cursor::processMotion(uint32_t timeMsec, double oldX, double oldY, bool allowFocusChange) {
+     updateHotCorner();
+     forwardEffectPointer();
+@@ -3551,6 +3869,14 @@ namespace umbriel {
+   }
+ 
+   void Cursor::forgetView(const View* view) {
++    for (const auto& stream : m_touchStreams) {
++      for (auto& contact : stream->contacts) {
++        if (contact.view == view) {
++          contact.view = nullptr;
++          stream->cancelGesture();
++        }
++      }
++    }
+     if (m_lastTitleBarClick.view == view) {
+       m_lastTitleBarClick = {};
+     }
+diff --git a/src/input/cursor.h b/src/input/cursor.h
+index 4b0239f87243ee6f96a34d2c31b536215b6ca023..36c6b3442fed8e010ebcb0a4e6a18d6d8e0ed6eb 100644
+--- a/src/input/cursor.h
++++ b/src/input/cursor.h
+@@ -23,6 +23,7 @@ struct wlr_surface;
+ struct wlr_tablet;
+ struct wlr_tablet_tool;
+ struct wlr_tablet_v2_tablet_tool;
++struct wlr_touch;
+ struct wlr_xcursor_manager;
+ 
+ namespace umbriel {
+@@ -124,6 +125,7 @@ namespace umbriel {
+     using GrabState =
+         std::variant<PassthroughGrab, MoveGrab, FloatingResizeGrab, TiledResizeGrab, PendingResizeGrab, ScrollDragGrab>;
+ 
++    struct TouchStream;
+     struct TabletToolState {
+       Cursor* cursor = nullptr;
+       wlr_tablet_tool* tool = nullptr;
+@@ -166,9 +168,10 @@ namespace umbriel {
+     bool visible() const { return !m_cursorHidden; }
+     // Re-sends the pointer to the cursor effect after outputs were added, moved or removed. wlr_cursor must have
+     // clamped the pointer onto the new layout first.
+-    void handleOutputLayoutChange() const;
++    void handleOutputLayoutChange();
+     wlr_xcursor_manager* xcursorManager() const { return m_xcursorManager; }
+     bool isPassthrough() const;
++    bool pointerConstrained() const { return m_activeConstraint != nullptr; }
+     bool canCaptureInput() const;
+     void setInputCaptured(bool captured);
+     View* grabbedView() const;
+@@ -186,6 +189,10 @@ namespace umbriel {
+     bool isResizingWorkspace(const Workspace* workspace) const;
+ 
+     void attachInputDevice(wlr_input_device* device);
++    // Invalidate recognition without interrupting ordinary client touches. A seat security boundary also ends
++    // existing client sequences before another surface can receive input.
++    void cancelTouchGestures();
++    void cancelTouches();
+     void applyConfig();
+     // Recheck a stationary drag when its workspace layout or drop-zone policy changes.
+     void refreshDropZonePreview();
+@@ -293,6 +300,7 @@ namespace umbriel {
+     static void onTouchMotion(wl_listener* listener, void* data);
+     static void onTouchCancel(wl_listener* listener, void* data);
+     static void onTouchFrame(wl_listener* listener, void* data);
++    static void onTouchDeviceDestroy(wl_listener* listener, void* data);
+     static void onTabletToolAxis(wl_listener* listener, void* data);
+     static void onTabletToolProximity(wl_listener* listener, void* data);
+     static void onTabletToolTip(wl_listener* listener, void* data);
+@@ -313,7 +321,9 @@ namespace umbriel {
+     void handleTouchUp(void* data);
+     void handleTouchMotion(void* data);
+     void handleTouchCancel(void* data);
+-    void handleTouchFrame();
++    TouchStream* touchStream(wlr_touch* touch) const;
++    int32_t allocateTouchId(int32_t physicalId) const;
++    void cancelTouchClient(wlr_seat_client* client);
+     void handleTabletToolAxis(void* data);
+     void handleTabletToolProximity(void* data);
+     void handleTabletToolTip(void* data);
+@@ -489,6 +499,7 @@ namespace umbriel {
+     } m_ssdButtonPress;
+     View* m_ssdHoverView = nullptr;
+     std::vector<std::unique_ptr<TabletToolState>> m_tools;
++    std::vector<std::unique_ptr<TouchStream>> m_touchStreams;
+     bool m_hoverFocusInvalidated = false;
+     // The window the pointer was over at the last hover decision. Sloppy hover refreshes only when another window is
+     // under the pointer now.
+@@ -540,7 +551,6 @@ namespace umbriel {
+     wl_listener m_touchUp{};
+     wl_listener m_touchMotion{};
+     wl_listener m_touchCancel{};
+-    wl_listener m_touchFrame{};
+     wl_listener m_tabletToolAxis{};
+     wl_listener m_tabletToolProximity{};
+     wl_listener m_tabletToolTip{};
+diff --git a/src/input/cursor_constraint.cpp b/src/input/cursor_constraint.cpp
+index d19fdfa90a99016d8028b2fbaf77e599f81e426c..30063e1cfec8fce4f63820bf7117e214db00a233 100644
+--- a/src/input/cursor_constraint.cpp
++++ b/src/input/cursor_constraint.cpp
+@@ -58,6 +58,7 @@ namespace umbriel {
+       return;
+     }
+ 
++    cancelTouchGestures();
+     m_constraintDestroy.notify = onConstraintDestroy;
+     wl_signal_add(&constraint->events.destroy, &m_constraintDestroy);
+     wlr_pointer_constraint_v1_send_activated(constraint);
+diff --git a/src/input/gestures.cpp b/src/input/gestures.cpp
+index 53366af91ecfe4c19a3a00c04009cd060edd8ed3..b802f5d5854db655b702f871b44ac9f79e064402 100644
+--- a/src/input/gestures.cpp
++++ b/src/input/gestures.cpp
+@@ -3,10 +3,15 @@
+ #include "input/cursor.h"
+ #include "input/event_time.h"
+ #include "input/gesture_physics.h"
++#include "input/input_capture.h"
+ #include "input/seat.h"
++#include "input/touch_recognizer.h"
+ #include "layout/scrolling.h"
+ #include "output/output.h"
+ #include "overview/overview.h"
++#include "scene/cheatsheet.h"
++#include "scene/quit_confirm.h"
++#include "server/focus.h"
+ #include "server/server.h"
+ #include "view/view.h"
+ // clang-format off
+@@ -97,9 +102,25 @@ namespace umbriel {
+     wl_signal_add(&cursor->events.hold_begin, &m_holdBegin);
+     m_holdEnd.notify = onHoldEnd;
+     wl_signal_add(&cursor->events.hold_end, &m_holdEnd);
++
++    wlr_seat* seat = server.seat()->wlr();
++    wl_signal* grabs[] = {&seat->events.pointer_grab_begin, &seat->events.keyboard_grab_begin, &seat->events.touch_grab_begin};
++    for (size_t i = 0; i < std::size(grabs); ++i) {
++      auto& watch = m_seatGrabs[i];
++      watch.server = &server;
++      watch.listener.notify = [](wl_listener* listener, void*) {
++        GrabWatch* watch = wl_container_of(listener, watch, listener);
++        watch->server->cursor()->cancelTouchGestures();
++      };
++      wl_signal_add(grabs[i], &watch.listener);
++    }
+   }
+ 
+   Gestures::~Gestures() {
++    clearTouchState();
++    for (auto& watch : m_seatGrabs) {
++      wl_list_remove(&watch.listener.link);
++    }
+     wl_list_remove(&m_swipeBegin.link);
+     wl_list_remove(&m_swipeUpdate.link);
+     wl_list_remove(&m_swipeEnd.link);
+@@ -111,6 +132,14 @@ namespace umbriel {
+   }
+ 
+   void Gestures::cancelForOutput(Output* output) {
++    if (m_touchOutput == output || (m_touchView != nullptr && m_touchWindowOutput == output)) {
++      if (m_touch == TouchState::Workspace) {
++        // The group's destructor owns the slide trees from here.
++        clearTouchState();
++      } else {
++        endTouchAction(false, 0);
++      }
++    }
+     if (m_output == output
+         && (m_state == State::Pending
+             || m_state == State::Scroll
+@@ -126,6 +155,7 @@ namespace umbriel {
+   }
+ 
+   void Gestures::cancelForLayoutChange() {
++    endTouchAction(false, 0);
+     if (m_state == State::Idle || m_state == State::Forward) {
+       return;
+     }
+@@ -274,6 +304,7 @@ namespace umbriel {
+     if (m_server->sessionLocked()) {
+       return false;
+     }
++    m_server->cursor()->cancelTouchGestures();
+     if (m_state != State::Idle) {
+       cancelActive();
+     }
+@@ -317,6 +348,7 @@ namespace umbriel {
+   // Restore layout/slide state without sending any protocol events.
+   // Used when the session locks mid-gesture.
+   void Gestures::silentCancel() {
++    endTouchAction(false, 0);
+     switch (m_state) {
+     case State::Scroll:
+       finishScroll(true, 0);
+@@ -347,6 +379,7 @@ namespace umbriel {
+     auto* event = static_cast<wlr_pointer_swipe_begin_event*>(data);
+     m_server->notifyInputActivity();
+     m_server->cancelModifierTap();
++    m_server->cursor()->cancelTouchGestures();
+     if (m_server->sessionLocked()) {
+       silentCancel();
+       return;
+@@ -738,9 +771,11 @@ namespace umbriel {
+     auto* event = static_cast<wlr_pointer_pinch_begin_event*>(data);
+     m_server->notifyInputActivity();
+     m_server->cancelModifierTap();
++    m_server->cursor()->cancelTouchGestures();
+     if (m_server->sessionLocked()) {
+       return;
+     }
++    m_pinchActive = true;
+     wlr_pointer_gestures_v1_send_pinch_begin(
+         m_server->pointerGestures(), m_server->seat()->wlr(), event->time_msec, event->fingers
+     );
+@@ -761,6 +796,7 @@ namespace umbriel {
+   void Gestures::handlePinchEnd(void* data) {
+     auto* event = static_cast<wlr_pointer_pinch_end_event*>(data);
+     m_server->notifyIdleActivity();
++    m_pinchActive = false;
+     if (m_server->sessionLocked()) {
+       return;
+     }
+@@ -769,15 +805,255 @@ namespace umbriel {
+     );
+   }
+ 
++  // The recognizer owns the activation threshold. These presentations consume its signed total, including the
++  // crossing frame. The action selects the destination independently of the fingers' physical direction.
++  bool Gestures::touchSeatAvailable() const {
++    wlr_seat* seat = m_server->seat()->wlr();
++    const Overview* overview = m_server->overview();
++    return !m_server->stopping() && !m_server->sessionLocked() && m_server->sessionLock() == nullptr
++        && (m_server->session() == nullptr || m_server->session()->active) && !m_server->keyboardShortcutsInhibited()
++        && m_server->exclusiveKeyboardLayer() == nullptr && !touchpadBusy() && m_server->cursor()->isPassthrough()
++        && !m_server->cursor()->pointerConstrained() && seat->drag == nullptr && seat->pointer_state.button_count == 0
++        && !wlr_seat_pointer_has_grab(seat) && !wlr_seat_keyboard_has_grab(seat) && !wlr_seat_touch_has_grab(seat)
++        && (m_server->inputCapture() == nullptr || !m_server->inputCapture()->active())
++        && (m_server->quitConfirm() == nullptr || !m_server->quitConfirm()->visible())
++        && (m_server->cheatsheet() == nullptr || !m_server->cheatsheet()->visible())
++        && (overview == nullptr || !overview->dragging());
++  }
++
++  void Gestures::clearTouchState() {
++    if (m_touchView != nullptr) {
++      wl_list_remove(&m_touchViewUnmap.link);
++      wl_list_remove(&m_touchViewDestroy.link);
++      m_touchView = nullptr;
++    }
++    m_touch = TouchState::Idle;
++    m_touchOutput = nullptr;
++    m_touchWindowOutput = nullptr;
++    m_touchWorkspace = nullptr;
++  }
++
++  void Gestures::onTouchViewUnmap(wl_listener* listener, void*) {
++    Gestures* self = wl_container_of(listener, self, m_touchViewUnmap);
++    self->clearTouchState();
++  }
++
++  void Gestures::onTouchViewDestroy(wl_listener* listener, void*) {
++    Gestures* self = wl_container_of(listener, self, m_touchViewDestroy);
++    self->clearTouchState();
++  }
++
++  bool Gestures::touchWindowAtOrigin() const {
++    return m_touchView != nullptr && m_touchView->mapped() && m_touchView->floating() && !m_touchView->attached()
++        && !m_touchView->scheduledFullscreen() && !m_touchView->currentFullscreen()
++        && m_touchView->currentOutput() == m_touchWindowOutput && m_touchView->layoutTargetX() == m_touchWindowX
++        && m_touchView->layoutTargetY() == m_touchWindowY;
++  }
++
++  Gestures::TouchAction Gestures::beginTouchAction(
++      const TouchGestureBinding& bind, double progress, uint32_t timeMsec, Output& output
++  ) {
++    if (m_touch != TouchState::Idle || !touchSeatAvailable() || !output.desktopEnabled()) {
++      return TouchAction::Unavailable;
++    }
++
++    const bool swipe = bind.kind == TouchGestureKind::Swipe || bind.kind == TouchGestureKind::EdgeSwipe;
++    const KeybindAction action = bind.action.action;
++    Overview* overview = m_server->overview();
++    if (swipe && (action == KeybindAction::WorkspaceNext || action == KeybindAction::WorkspacePrevious)) {
++      WorkspaceGroup* group = output.workspaceGroup();
++      Workspace* base = group != nullptr ? group->active() : nullptr;
++      if (base == nullptr || (overview != nullptr && overview->active())) {
++        return TouchAction::Unavailable;
++      }
++      const bool next = action == KeybindAction::WorkspaceNext;
++      const bool hasPrev = base->index() > 0;
++      const bool hasNext = base->index() + 1 < group->workspaceCount();
++      if (!(next ? hasNext : hasPrev) || !group->slideBegin(hasPrev, hasNext)) {
++        return TouchAction::Unavailable;
++      }
++      m_touch = TouchState::Workspace;
++      m_touchWorkspace = base;
++      m_touchStep = next ? 1 : -1;
++      m_touchBase = group->slideProgress();
++      m_touchNorm = kSwipeWorkspacePx;
++    } else if (swipe && (action == KeybindAction::OverviewOpen || action == KeybindAction::OverviewClose
++                         || action == KeybindAction::OverviewToggle)) {
++      if (overview == nullptr) {
++        return TouchAction::Unavailable;
++      }
++      const bool wasOpen = overview->interactive();
++      if ((wasOpen && action == KeybindAction::OverviewOpen) || (!wasOpen && action == KeybindAction::OverviewClose)) {
++        return TouchAction::Unavailable;
++      }
++      overview->cancelNavigation();
++      m_touch = TouchState::Overview;
++      m_touchStep = wasOpen ? -1 : 1;
++      m_touchBase = overview->gestureProgress();
++      m_touchNorm = kOverviewDistancePx;
++    } else if (swipe && action == KeybindAction::WindowMoveBy) {
++      const auto* arg = payloadIf<WindowMoveByArg>(bind.action);
++      if (arg == nullptr || (overview != nullptr && overview->active())) {
++        return TouchAction::Unavailable;
++      }
++      View* target = nullptr;
++      if (arg->id.empty()) {
++        target = focusedWindow(*m_server);
++      } else {
++        for (const auto& candidate : m_server->views()) {
++          const char* id = candidate != nullptr && candidate->mapped() ? candidate->extForeignIdentifier() : nullptr;
++          if (id != nullptr && arg->id == id) {
++            target = candidate.get();
++            break;
++          }
++        }
++      }
++      View* view = target != nullptr ? target->placementRoot() : nullptr;
++      if (view == nullptr || !view->presented() || view->rootSurface() == nullptr) {
++        return TouchAction::Unavailable;
++      }
++      const auto end = view->floatingMoveByTarget(arg->deltaX, arg->deltaY, view->floatingUsableArea());
++      if (!end || (end->x == view->layoutTargetX() && end->y == view->layoutTargetY())) {
++        return TouchAction::Unavailable;
++      }
++      m_touch = TouchState::Window;
++      m_touchView = view;
++      m_touchWindowOutput = view->currentOutput();
++      m_touchWindowX = view->layoutTargetX();
++      m_touchWindowY = view->layoutTargetY();
++      m_touchDeltaX = arg->deltaX;
++      m_touchDeltaY = arg->deltaY;
++      m_touchNorm = std::max(std::hypot(arg->deltaX, arg->deltaY), 2.0 * bind.threshold);
++      // Stop any position tween at its authoritative target. Only the frame will move until release.
++      view->setLayoutTarget(m_touchWindowX, m_touchWindowY);
++      m_touchViewUnmap.notify = onTouchViewUnmap;
++      wl_signal_add(&view->rootSurface()->events.unmap, &m_touchViewUnmap);
++      m_touchViewDestroy.notify = onTouchViewDestroy;
++      wl_signal_add(&view->sceneTree()->node.events.destroy, &m_touchViewDestroy);
++    } else {
++      m_touch = TouchState::Discrete;
++      m_touchOutput = &output;
++      return TouchAction::Discrete;
++    }
++
++    m_touchOutput = &output;
++    m_touchTracker.reset();
++    if (m_touch != TouchState::Window) {
++      m_touchTracker.push(m_touchStep * progress, timeMsec);
++    }
++    if (!applyTouchProgress(progress)) {
++      endTouchAction(false, 0);
++      return TouchAction::Unavailable;
++    }
++    return TouchAction::Continuous;
++  }
++
++  bool Gestures::touchTargetValid() const {
++    const Overview* overview = m_server->overview();
++    switch (m_touch) {
++    case TouchState::Workspace: {
++      const WorkspaceGroup* group = m_touchOutput->workspaceGroup();
++      return group != nullptr && group->active() == m_touchWorkspace && group->slideActive()
++          && group->slideProgress() == m_touchPosition && (overview == nullptr || !overview->active());
++    }
++    case TouchState::Overview:
++      return overview != nullptr && overview->gestureAt(m_touchPosition);
++    case TouchState::Window:
++      return touchWindowAtOrigin() && m_touchView->presented() && (overview == nullptr || !overview->active());
++    case TouchState::Discrete:
++      return true;
++    case TouchState::Idle:
++      return false;
++    }
++    return false;
++  }
++
++  bool Gestures::applyTouchProgress(double progress) {
++    if (m_touch == TouchState::Window) {
++      const auto end = m_touchView->floatingMoveByTarget(m_touchDeltaX, m_touchDeltaY, m_touchView->floatingUsableArea());
++      if (!end) {
++        return false;
++      }
++      const double fraction = std::clamp(progress / m_touchNorm, 0.0, 1.0);
++      m_touchView->setDragPosition(static_cast<int>(std::lround(std::lerp(m_touchWindowX, end->x, fraction))),
++                                  static_cast<int>(std::lround(std::lerp(m_touchWindowY, end->y, fraction))), false);
++      return true;
++    }
++    const bool workspace = m_touch == TouchState::Workspace;
++    const double position = m_touchBase + m_touchStep * progress / m_touchNorm;
++    m_touchPosition = GesturePhysics::rubberBand(position, workspace ? -1.0 : 0.0, 1.0, GesturePhysics::kOverscrollLimit);
++    if (workspace) {
++      m_touchOutput->workspaceGroup()->slideApply(m_touchPosition);
++      return true;
++    }
++    Overview* overview = m_server->overview();
++    overview->gestureUpdate(m_touchPosition);
++    return overview->gestureAt(m_touchPosition);
++  }
++
++  bool Gestures::updateTouchAction(double progress, uint32_t timeMsec) {
++    if (!touchTargetValid() || !touchSeatAvailable()) {
++      return false;
++    }
++    if (m_touch == TouchState::Discrete) {
++      return true;
++    }
++    if (m_touch != TouchState::Window) {
++      m_touchTracker.push(m_touchStep * progress - m_touchTracker.pos(), timeMsec);
++    }
++    return applyTouchProgress(progress);
++  }
++
++  bool Gestures::endTouchAction(bool commit, uint32_t timeMsec) {
++    if (m_touch == TouchState::Idle) {
++      return false;
++    }
++    const TouchState state = m_touch;
++    const bool ownsPresentation = touchTargetValid();
++    const bool valid = ownsPresentation && (!commit || touchSeatAvailable());
++    const bool finish = commit && valid;
++    Output* output = m_touchOutput;
++    WorkspaceGroup* group = state == TouchState::Workspace && ownsPresentation ? output->workspaceGroup() : nullptr;
++    Overview* overview = state == TouchState::Overview && ownsPresentation ? m_server->overview() : nullptr;
++    View* view = state == TouchState::Window && touchWindowAtOrigin() ? m_touchView : nullptr;
++    clearTouchState(); // settling can synchronously change focus or reconcile workspace inventory
++
++    double velocity = 0.0;
++    if (finish && (group != nullptr || overview != nullptr)) {
++      m_touchTracker.push(0.0, timeMsec);
++      const double raw = m_touchBase + m_touchTracker.pos() / m_touchNorm;
++      velocity = m_touchTracker.velocity() / m_touchNorm
++          * GesturePhysics::rubberBandDerivative(raw, group != nullptr ? -1.0 : 0.0, 1.0, GesturePhysics::kOverscrollLimit);
++    }
++    if (group != nullptr) {
++      group->slideSettle(finish ? m_touchStep : 0, velocity);
++      if (finish) {
++        m_server->cursor()->clearConstraint();
++        m_server->refocus(output);
++        m_server->cursor()->refocusAfterSceneChange();
++      }
++    } else if (overview != nullptr) {
++      overview->gestureEnd(finish ? m_touchStep > 0 : m_touchStep < 0, velocity);
++    } else if (view != nullptr) {
++      if (!finish || !view->moveFloatingBy(m_touchDeltaX, m_touchDeltaY)) {
++        view->animateTo(m_touchWindowX, m_touchWindowY);
++        return !commit;
++      }
++    }
++    return valid;
++  }
++
+   // ===== Hold handlers (forward unconditionally) =====
+ 
+   void Gestures::handleHoldBegin(void* data) {
+     auto* event = static_cast<wlr_pointer_hold_begin_event*>(data);
+     m_server->notifyInputActivity();
+     m_server->cancelModifierTap();
++    m_server->cursor()->cancelTouchGestures();
+     if (m_server->sessionLocked()) {
+       return;
+     }
++    m_holdActive = true;
+     wlr_pointer_gestures_v1_send_hold_begin(
+         m_server->pointerGestures(), m_server->seat()->wlr(), event->time_msec, event->fingers
+     );
+@@ -786,6 +1062,7 @@ namespace umbriel {
+   void Gestures::handleHoldEnd(void* data) {
+     auto* event = static_cast<wlr_pointer_hold_end_event*>(data);
+     m_server->notifyIdleActivity();
++    m_holdActive = false;
+     if (m_server->sessionLocked()) {
+       return;
+     }
+diff --git a/src/input/gestures.h b/src/input/gestures.h
+index 1e86d4f9c7786714382cf93c5bd4cb83d6151e7f..87fa8826da87f817e616f90f9facc27a62da5395 100644
+--- a/src/input/gestures.h
++++ b/src/input/gestures.h
+@@ -10,6 +10,8 @@ namespace umbriel {
+ 
+   class Output;
+   class Server;
++  struct TouchGestureBinding;
++  class View;
+   class Workspace;
+   class WorkspaceGroup;
+   enum class WorkspaceAxis;
+@@ -23,8 +25,23 @@ namespace umbriel {
+     Gestures& operator=(const Gestures&) = delete;
+ 
+     void cancelForOutput(Output* output);
+-    // Settle every compositor-owned gesture before a layout change replaces the
+-    // objects and axes it captured. Client-forwarded gestures are left alone.
++    // ===== Touchscreen gesture sink (owned by Cursor's wl_touch pipeline) =====
++
++    // What a matched touchscreen gesture can drive.
++    enum class TouchAction { Unavailable, Discrete, Continuous };
++
++    // Start the presentation with the recognizer's signed total, including the crossing frame. An unavailable
++    // destination leaves an application touch stream intact.
++    TouchAction beginTouchAction(const TouchGestureBinding& bind, double progress, uint32_t timeMsec, Output& output);
++    // Feed the signed total progress after a device frame. False means the sink lost the target and the caller must
++    // cancel.
++    bool updateTouchAction(double progress, uint32_t timeMsec);
++    // Settle or roll back the presentation at release. False when nothing was running.
++    bool endTouchAction(bool commit, uint32_t timeMsec);
++    bool touchSeatAvailable() const;
++    // Touchpad streams retain their seat ownership through their corresponding end event.
++    bool touchpadBusy() const { return m_state != State::Idle || m_pinchActive || m_holdActive; }
++
+     void cancelForLayoutChange();
+     // Ends an in-flight workspace swipe without settling its slide, for the overview to finish on the filmstrip.
+     // `target` is where a release would land, the starting workspace when it would snap back; `offset` is the swipe's
+@@ -45,12 +62,14 @@ namespace umbriel {
+     void endPointerScroll(bool cancelled, uint32_t timeMsec);
+     // A gesture or pointer scroll is moving compositor content.
+     bool movingContent() const {
+-      return m_state != State::Idle && m_state != State::Forward && m_state != State::Pending;
++      return (m_state != State::Idle && m_state != State::Forward && m_state != State::Pending)
++          || (m_touch != TouchState::Idle && m_touch != TouchState::Discrete);
+     }
+ 
+   private:
+     enum class State { Idle, Forward, Pending, Scroll, Switch, Overview, OverviewSelect };
+     enum class ScrollSource { None, Swipe, Pointer, OverviewPointer };
++    enum class TouchState { Idle, Discrete, Workspace, Overview, Window };
+ 
+     static void onSwipeBegin(wl_listener* listener, void* data);
+     static void onSwipeUpdate(wl_listener* listener, void* data);
+@@ -75,6 +94,12 @@ namespace umbriel {
+     void finishSwitch(bool cancelled, uint32_t timeMsec);
+     void finishOverview(bool cancelled, uint32_t timeMsec);
+     void silentCancel();
++    bool touchWindowAtOrigin() const;
++    bool touchTargetValid() const;
++    bool applyTouchProgress(double progress);
++    void clearTouchState();
++    static void onTouchViewUnmap(wl_listener* listener, void*);
++    static void onTouchViewDestroy(wl_listener* listener, void*);
+     [[nodiscard]] bool beginScroll(Workspace* workspace, double scale, ScrollSource source);
+     void updateScroll(double delta, uint32_t timeMsec);
+     // Travel along the workspace axis, in the pixels libinput reports for it.
+@@ -125,6 +150,29 @@ namespace umbriel {
+     bool m_overviewWasOpen = false;
+     SwipeTracker m_overviewTracker;
+ 
++    bool m_pinchActive = false;
++    bool m_holdActive = false;
++    TouchState m_touch = TouchState::Idle;
++    Output* m_touchOutput = nullptr;         // cleared by cancelForOutput
++    Workspace* m_touchWorkspace = nullptr;   // identity of the slide base, only compared
++    int m_touchStep = 0;                     // requested workspace or zoom direction
++    double m_touchBase = 0;
++    double m_touchNorm = 1;
++    double m_touchPosition = 0;              // last applied slide or zoom progress
++    SwipeTracker m_touchTracker;
++
++    // Unmap and frame destruction both end the lifetime of this borrowed window.
++    View* m_touchView = nullptr;
++    Output* m_touchWindowOutput = nullptr;
++    wl_listener m_touchViewUnmap{};
++    wl_listener m_touchViewDestroy{};
++    int m_touchWindowX = 0, m_touchWindowY = 0;
++    int m_touchDeltaX = 0, m_touchDeltaY = 0;
++
++    struct GrabWatch {
++      wl_listener listener{};
++      Server* server = nullptr;
++    } m_seatGrabs[3];
+     wl_listener m_swipeBegin{};
+     wl_listener m_swipeUpdate{};
+     wl_listener m_swipeEnd{};
+diff --git a/src/input/touch_recognizer.cpp b/src/input/touch_recognizer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6e831dd12f91103951685cc6f745b65aae6d35a
+--- /dev/null
++++ b/src/input/touch_recognizer.cpp
+@@ -0,0 +1,305 @@
++#include "input/touch_recognizer.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++
++namespace umbriel {
++  namespace {
++    constexpr double kHoldSlop = 8.0;
++    constexpr double kEdgeWidth = 24.0;
++    using Kind = TouchGestureKind;
++    using Dir = TouchGestureDirection;
++    using Edge = TouchGestureEdge;
++  }
++
++  std::vector<TouchGestureBinding> defaultTouchGestures() {
++    std::vector<TouchGestureBinding> bindings;
++    bindings.reserve(3);
++    const auto add = [&](Kind kind, Dir direction, Edge edge, int fingers, KeybindAction action) {
++      auto& b = bindings.emplace_back();
++      b.kind = kind;
++      b.direction = direction;
++      b.edge = edge;
++      b.fingers = fingers;
++      b.action.action = action;
++    };
++    add(Kind::EdgeSwipe, Dir::Up, Edge::Bottom, 3, KeybindAction::OverviewOpen);
++    add(Kind::Swipe, Dir::Up, Edge::None, 3, KeybindAction::WorkspaceNext);
++    add(Kind::Swipe, Dir::Down, Edge::None, 3, KeybindAction::WorkspacePrevious);
++    return bindings;
++  }
++
++  void TouchRecognizer::begin(std::span<const TouchGestureBinding> bindings, OutputBox output) {
++    m_bindings = bindings;
++    m_output = output;
++    m_contacts.clear();
++    m_winner.reset();
++    m_lastTime.reset();
++    m_deadline.reset();
++    m_dirty = false;
++    m_holdPossible = true;
++    m_draining = bindings.empty();
++    m_last = {};
++  }
++
++  TouchRecognizer::Contacts::iterator TouchRecognizer::find(int32_t id) {
++    return std::ranges::find(m_contacts, id, &Contact::id);
++  }
++
++  bool TouchRecognizer::acceptTime(uint32_t timeMsec) {
++    if (m_lastTime && static_cast<int32_t>(timeMsec - *m_lastTime) < 0) {
++      return false;
++    }
++    m_lastTime = timeMsec;
++    return true;
++  }
++
++  void TouchRecognizer::rebase(uint32_t timeMsec) {
++    m_formedAt = timeMsec;
++    m_deadline.reset();
++    m_measureShape = m_trackAngle = m_dirty = false;
++    m_startX = m_startY = m_startRadius = m_angle = m_rotation = 0;
++    for (auto& c : m_contacts) {
++      c.startX = c.x;
++      c.startY = c.y;
++      m_startX += c.x;
++      m_startY += c.y;
++      if (std::hypot(c.x - c.downX, c.y - c.downY) > kHoldSlop) {
++        m_holdPossible = false;
++      }
++    }
++    const double count = static_cast<double>(m_contacts.size());
++    m_startX /= count;
++    m_startY /= count;
++    for (const auto& b : m_bindings) {
++      if (b.fingers != static_cast<int>(m_contacts.size())) {
++        continue;
++      }
++      if (b.kind == Kind::Hold && m_holdPossible) {
++        const auto delay = static_cast<uint32_t>(std::ceil(b.threshold / b.sensitivity));
++        if (!m_deadline || delay < *m_deadline - timeMsec) {
++          m_deadline = timeMsec + delay;
++        }
++      }
++      m_trackAngle |= b.kind == Kind::Rotate;
++      m_measureShape |= b.kind == Kind::Rotate || b.kind == Kind::Pinch;
++    }
++    if (m_measureShape) {
++      for (const auto& c : m_contacts) {
++        m_startRadius += std::hypot(c.x - m_startX, c.y - m_startY);
++      }
++      m_startRadius /= count;
++    }
++  }
++
++  TouchRecognizer::Sample TouchRecognizer::sample() {
++    Sample s;
++    const double count = static_cast<double>(m_contacts.size());
++    for (const auto& c : m_contacts) {
++      s.x += c.x;
++      s.y += c.y;
++    }
++    s.x /= count;
++    s.y /= count;
++    s.dx = s.x - m_startX;
++    s.dy = s.y - m_startY;
++    if (!m_measureShape || m_startRadius <= 1e-6) {
++      return s;
++    }
++    double dot = 0, cross = 0, radius = 0;
++    for (const auto& c : m_contacts) {
++      const double x = c.x - s.x, y = c.y - s.y;
++      radius += std::hypot(x, y);
++      if (m_trackAngle) {
++        const double u = c.startX - m_startX, v = c.startY - m_startY;
++        dot += u * x + v * y;
++        cross += u * y - v * x;
++      }
++    }
++    s.spread = radius / count - m_startRadius;
++    if (m_trackAngle && std::hypot(dot, cross) > 1e-6) {
++      const double angle = std::atan2(cross, dot) * 180.0 / std::numbers::pi;
++      m_rotation += std::remainder(angle - m_angle, 360.0);
++      m_angle = angle;
++      s.rotation = m_rotation;
++      s.shapeValid = true;
++    }
++    return s;
++  }
++
++  bool TouchRecognizer::matches(const TouchGestureBinding& b, const Sample& s) const {
++    if (b.fingers != static_cast<int>(m_contacts.size())) {
++      return false;
++    }
++    switch (b.kind) {
++    case Kind::Hold: return m_holdPossible;
++    case Kind::Rotate: return s.shapeValid;
++    case Kind::Pinch: return m_startRadius > 1e-6;
++    case Kind::EdgeSwipe:
++      if (m_output.width <= 0 || m_output.height <= 0 || !std::ranges::all_of(m_contacts, [&](const Contact& c) {
++            const double x = c.downX - m_output.x, y = c.downY - m_output.y;
++            if (x < 0 || y < 0 || x > m_output.width || y > m_output.height) {
++              return false;
++            }
++            switch (b.edge) {
++            case Edge::Left: return x <= kEdgeWidth;
++            case Edge::Right: return m_output.width - x <= kEdgeWidth;
++            case Edge::Top: return y <= kEdgeWidth;
++            case Edge::Bottom: return m_output.height - y <= kEdgeWidth;
++            default: return false;
++            }
++          })) {
++        return false;
++      }
++      [[fallthrough]];
++    case Kind::Swipe:
++      return b.direction == Dir::Left || b.direction == Dir::Right ? std::abs(s.dx) >= std::abs(s.dy)
++                                                                   : std::abs(s.dy) >= std::abs(s.dx);
++    }
++    return false;
++  }
++
++  double TouchRecognizer::progress(const TouchGestureBinding& b, const Sample& s, uint32_t now) const {
++    double value = 0;
++    switch (b.direction) {
++    case Dir::Left: value = -s.dx; break;
++    case Dir::Right: value = s.dx; break;
++    case Dir::Up: value = -s.dy; break;
++    case Dir::Down: value = s.dy; break;
++    case Dir::In: value = -s.spread; break;
++    case Dir::Out: value = s.spread; break;
++    case Dir::Clockwise: value = s.rotation; break;
++    case Dir::Counterclockwise: value = -s.rotation; break;
++    case Dir::None: value = now - m_formedAt; break;
++    }
++    return value * b.sensitivity;
++  }
++
++  TouchRecognizer::Event TouchRecognizer::emit(Phase phase, const Sample& s, double value) {
++    m_last = {phase, *m_winner, value, s.x, s.y};
++    return m_last;
++  }
++
++  TouchRecognizer::Event TouchRecognizer::down(int32_t id, double x, double y, uint32_t now) {
++    if (m_draining) {
++      return {};
++    }
++    if (m_winner || !acceptTime(now) || find(id) != m_contacts.end() || !std::isfinite(x) || !std::isfinite(y)) {
++      return cancel();
++    }
++    m_contacts.push_back({id, x, y, x, y, x, y});
++    rebase(now);
++    return {};
++  }
++
++  TouchRecognizer::Event TouchRecognizer::motion(int32_t id, double x, double y, uint32_t now) {
++    if (m_draining) {
++      return {};
++    }
++    const auto c = find(id);
++    if (c == m_contacts.end() || !acceptTime(now) || !std::isfinite(x) || !std::isfinite(y)) {
++      return cancel();
++    }
++    c->x = x;
++    c->y = y;
++    m_dirty = true;
++    if (m_holdPossible && std::hypot(x - c->downX, y - c->downY) > kHoldSlop) {
++      m_holdPossible = false;
++      m_deadline.reset();
++    }
++    return {};
++  }
++
++  TouchRecognizer::Event TouchRecognizer::frame(uint32_t now) {
++    if (m_draining || m_contacts.empty()) {
++      return {};
++    }
++    if (!acceptTime(now)) {
++      return cancel();
++    }
++    if (!m_dirty) {
++      return {};
++    }
++    m_dirty = false;
++    const Sample s = sample();
++    if (m_winner) {
++      const auto& b = m_bindings[*m_winner];
++      if (b.kind == Kind::Hold) {
++        return {};
++      }
++      const double value = progress(b, s, now);
++      if (value < b.threshold || (b.kind == Kind::Rotate && !s.shapeValid)) {
++        return cancel();
++      }
++      return emit(Phase::Update, s, value);
++    }
++    for (size_t i = 0; i < m_bindings.size(); ++i) {
++      const auto& b = m_bindings[i];
++      if (b.kind == Kind::Hold || !matches(b, s)) {
++        continue;
++      }
++      const double value = progress(b, s, now);
++      if (value >= b.threshold) {
++        m_winner = i;
++        m_deadline.reset();
++        return emit(Phase::Claim, s, value);
++      }
++    }
++    return {};
++  }
++
++  std::optional<uint32_t> TouchRecognizer::deadline() const { return m_deadline; }
++
++  TouchRecognizer::Event TouchRecognizer::timer(uint32_t now) {
++    if (!m_deadline || static_cast<int32_t>(now - *m_deadline) < 0 || !m_holdPossible) {
++      return {};
++    }
++    // Timer timestamps must not advance the input stream's clock. A queued device frame may be older.
++    for (size_t i = 0; i < m_bindings.size(); ++i) {
++      const auto& b = m_bindings[i];
++      if (b.kind == Kind::Hold && b.fingers == static_cast<int>(m_contacts.size())) {
++        const double value = progress(b, {}, now);
++        if (value >= b.threshold) {
++          m_winner = i;
++          m_deadline.reset();
++          return emit(Phase::Claim, sample(), value);
++        }
++      }
++    }
++    return {};
++  }
++
++  TouchRecognizer::Event TouchRecognizer::up(int32_t id, uint32_t now) {
++    if (m_draining) {
++      return {};
++    }
++    if (!acceptTime(now) || find(id) == m_contacts.end() || !m_winner) {
++      return cancel();
++    }
++    const auto& b = m_bindings[*m_winner];
++    const Sample s = sample(); // include the last motion before this lift
++    const double value = progress(b, s, now);
++    if (b.kind != Kind::Hold && (value < b.threshold || (b.kind == Kind::Rotate && !s.shapeValid))) {
++      return cancel();
++    }
++    const Event end = emit(Phase::End, s, value);
++    m_winner.reset();
++    cancel();
++    return end;
++  }
++
++  TouchRecognizer::Event TouchRecognizer::cancel() {
++    Event event;
++    if (m_winner) {
++      event = m_last;
++      event.phase = Phase::Cancel;
++    }
++    m_winner.reset();
++    m_deadline.reset();
++    m_draining = true;
++    m_contacts.clear();
++    m_bindings = {};
++    return event;
++  }
++} // namespace umbriel
+diff --git a/src/input/touch_recognizer.h b/src/input/touch_recognizer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7b7ab0a7c2cedbb79016d0d661bee7a741897cf
+--- /dev/null
++++ b/src/input/touch_recognizer.h
+@@ -0,0 +1,87 @@
++#pragma once
++
++#include "config/keybind_parse.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <vector>
++
++namespace umbriel {
++
++  enum class TouchGestureKind { Swipe, EdgeSwipe, Hold, Pinch, Rotate };
++  enum class TouchGestureDirection { None, Left, Right, Up, Down, In, Out, Clockwise, Counterclockwise };
++  enum class TouchGestureEdge { None, Left, Right, Top, Bottom };
++
++  struct TouchGestureBinding {
++    TouchGestureKind kind = TouchGestureKind::Swipe;
++    TouchGestureDirection direction = TouchGestureDirection::None;
++    TouchGestureEdge edge = TouchGestureEdge::None;
++    int fingers = 1;
++    double threshold = 48.0;
++    double sensitivity = 1.0;
++    Keybind action;
++    bool operator==(const TouchGestureBinding&) const = default;
++  };
++
++  std::vector<TouchGestureBinding> defaultTouchGestures();
++
++  // One touch device, one sequence. No seat, event loop, action dispatch or config ownership.
++  class TouchRecognizer {
++  public:
++    struct OutputBox {
++      double x, y, width, height; // logical layout coordinates of the first contact's output
++    };
++    enum class Phase { None, Claim, Update, End, Cancel };
++    struct Event {
++      Phase phase = Phase::None;
++      size_t binding = 0;  // index in the borrowed list; meaningful only for non-None events
++      double progress = 0; // signed TOTAL in the binding's direction, including the crossing sample and sensitivity
++      double x = 0, y = 0; // logical layout centroid, before removing any lifted contact
++    };
++
++    // Call before the first down; keep bindings immutable and alive until End/Cancel or the last unclaimed up.
++    void begin(std::span<const TouchGestureBinding> bindings, OutputBox output);
++    Event down(int32_t id, double x, double y, uint32_t timeMsec);
++    Event motion(int32_t id, double x, double y, uint32_t timeMsec);
++    Event up(int32_t id, uint32_t timeMsec);
++    // Evaluate motion only at the device frame boundary, not on a mixture of old and new finger positions.
++    Event frame(uint32_t timeMsec);
++    // Absolute uint32 CLOCK_MONOTONIC milliseconds, modulo 2^32. Disarm the timer for nullopt.
++    [[nodiscard]] std::optional<uint32_t> deadline() const;
++    Event timer(uint32_t nowMsec);
++    // Cancel the winner (if any) once and ignore further gestures until all fingers lift or the owner calls begin.
++    Event cancel();
++
++  private:
++    struct Contact {
++      int32_t id;
++      double downX, downY, startX, startY, x, y;
++    };
++    struct Sample {
++      double x = 0, y = 0, dx = 0, dy = 0, spread = 0, rotation = 0;
++      bool shapeValid = false;
++    };
++    using Contacts = std::vector<Contact>;
++    Contacts::iterator find(int32_t id);
++    bool acceptTime(uint32_t timeMsec);
++    void rebase(uint32_t timeMsec);
++    Sample sample();
++    double progress(const TouchGestureBinding& binding, const Sample& s, uint32_t timeMsec) const;
++    bool matches(const TouchGestureBinding& binding, const Sample& s) const;
++    Event emit(Phase phase, const Sample& s, double value);
++
++    std::span<const TouchGestureBinding> m_bindings;
++    OutputBox m_output{};
++    Contacts m_contacts;
++    std::optional<size_t> m_winner;
++    std::optional<uint32_t> m_lastTime, m_deadline;
++    uint32_t m_formedAt = 0;
++    bool m_draining = true, m_dirty = false, m_holdPossible = true;
++    bool m_measureShape = false, m_trackAngle = false;
++    double m_startX = 0, m_startY = 0, m_startRadius = 0, m_angle = 0, m_rotation = 0;
++    Event m_last;
++  };
++
++} // namespace umbriel
+diff --git a/src/overview/overview.h b/src/overview/overview.h
+index 1bdcfc1bb1094bab58aa3b69866e16dd866b4f4f..5f5dbe3aec55c0bda7162d7e7c97320c4649ca07 100644
+--- a/src/overview/overview.h
++++ b/src/overview/overview.h
+@@ -73,6 +73,8 @@ namespace umbriel {
+     // 4-finger swipe. `progress` is rubber-banded by the caller, so it can sit slightly outside [0, 1] at either end.
+     // `releaseVelocity` is the speed the fingers were still moving at when they left, in overview progress per second,
+     // and is zero for callers that are not a gesture.
++    double gestureProgress() const { return m_progress; }
++    bool gestureAt(double progress) const { return interactive() && m_targetProgress == progress; }
+     void gestureUpdate(double progress);
+     void gestureEnd(bool commitOpen, double releaseVelocity = 0);
+ 
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index 326cfafd2066dea7e7dbca863e6976adc1f1e777..d48bd4ec1a4c11607e0252a8671a640fec81488d 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -638,6 +638,7 @@ namespace umbriel {
+     self = wl_container_of(listener, self, m_sessionActive);
+     self->updateDrmLeaseState();
+     if (!self->m_session->active) {
++      self->m_cursor->cancelTouches();
+       self->failGlobalShortcuts();
+       if (self->m_globalShortcuts != nullptr) {
+         self->m_globalShortcuts->suspend();
+@@ -1083,6 +1084,9 @@ namespace umbriel {
+ 
+   Server::~Server() {
+     m_stopping = true;
++    if (m_cursor != nullptr) {
++      m_cursor->cancelTouches();
++    }
+     updateDrmLeaseState();
+     if (m_globalShortcuts != nullptr) {
+       m_globalShortcuts.reset();
+diff --git a/src/server/server_events.cpp b/src/server/server_events.cpp
+index b725bab69e7389bc2ef2d8337156b75f74c3ce74..c7d16a5c19cc904f3c289eac53b34147adacac97 100644
+--- a/src/server/server_events.cpp
++++ b/src/server/server_events.cpp
+@@ -994,6 +994,7 @@ namespace umbriel {
+ 
+   void Server::handleConfigReload(const ConfigReloadResult& result) {
+     if (result.success) {
++      m_cursor->cancelTouchGestures();
+       if (m_globalShortcuts != nullptr) {
+         m_globalShortcuts->refreshConfig();
+       }
+@@ -2051,6 +2052,7 @@ namespace umbriel {
+       wlr_session_lock_v1_destroy(lock);
+       return;
+     }
++    m_cursor->cancelTouches();
+ 
+     m_sessionLock = std::make_unique<SessionLock>(*this, lock);
+     updateDrmLeaseState();
+@@ -2063,6 +2065,7 @@ namespace umbriel {
+     }
+ 
+     if (!m_sessionLocked) {
++      m_cursor->cancelTouches();
+       m_lockFocusOutput.clear();
+       if (View* focused = View::fromSurface(m_seat->wlr()->keyboard_state.focused_surface)) {
+         if (Workspace* workspace = focused->workspace(); workspace != nullptr && workspace->group() != nullptr) {
+@@ -2104,6 +2107,7 @@ namespace umbriel {
+   }
+ 
+   void Server::unlockSession() {
++    m_cursor->cancelTouches();
+     m_sessionLocked = false;
+     if (m_eisInput != nullptr) {
+       m_eisInput->setSessionLocked(false);
+@@ -2340,6 +2344,9 @@ namespace umbriel {
+   void Server::onLayerKeyboardFocusChange(wl_listener* listener, void* /*data*/) {
+     Server* self;
+     self = wl_container_of(listener, self, m_layerKeyboardFocusChange);
++    if (self->keyboardShortcutsInhibited() || self->exclusiveKeyboardLayer() != nullptr) {
++      self->m_cursor->cancelTouchGestures();
++    }
+     self->scheduleIpcLayersEvent();
+   }
+ 
+@@ -2359,8 +2366,8 @@ namespace umbriel {
+     touch->server = this;
+     touch->device = device;
+     touch->destroy.notify = onTouchDestroy;
+-    wl_signal_add(&device->events.destroy, &touch->destroy);
+     m_cursor->attachInputDevice(device);
++    wl_signal_add(&device->events.destroy, &touch->destroy);
+     applyTouchConfig(*touch);
+     m_touchDevices.push_back(std::move(touch));
+     kLog.info("input: added touch device '{}'", deviceName(device));
+diff --git a/src/server/server_keybinds.cpp b/src/server/server_keybinds.cpp
+index 27882dd63e2a074b10236e86a7fad691089ec7d4..4a75a7e629978889f39b2511896b352e545c66c7 100644
+--- a/src/server/server_keybinds.cpp
++++ b/src/server/server_keybinds.cpp
+@@ -278,6 +278,9 @@ namespace umbriel {
+         wlr_keyboard_shortcuts_inhibitor_v1_deactivate(inhibitor);
+       }
+     }
++    if (m_cursor != nullptr && keyboardShortcutsInhibited()) {
++      m_cursor->cancelTouchGestures();
++    }
+   }
+ 
+   bool Server::toggleKeyboardShortcutsInhibit() {
+@@ -306,6 +309,7 @@ namespace umbriel {
+     refreshKeyboardShortcutsInhibitors();
+     if (enable && !clientInhibitor) {
+       m_manualShortcutsInhibit.enable(focused);
++      m_cursor->cancelTouchGestures();
+     }
+     return true;
+   }
+diff --git a/src/view/view.h b/src/view/view.h
+index cf0d38152fa1a83ae0b91314e337626332f2ce9f..a28acf6637e881168e32b2be038ab3b050901202 100644
+--- a/src/view/view.h
++++ b/src/view/view.h
+@@ -440,6 +440,8 @@ namespace umbriel {
+     bool centerFloating();
+     // Place the floating window at an anchored position in its output's usable area. False when not floating.
+     bool moveFloatingTo(const WindowPosition& position);
++    // Resolve the endpoint used for both an interactive move-by preview and its eventual placement.
++    std::optional<FloatingPoint> floatingMoveByTarget(int deltaX, int deltaY, const wlr_box& usable) const;
+     // Shift the floating window by logical pixels, clamped to its output's usable area. False when not floating.
+     bool moveFloatingBy(int deltaX, int deltaY);
+     // Move the floating window to one edge of its output's usable area, inside the layout struts, gap and borders, and
+diff --git a/src/view/view_floating.cpp b/src/view/view_floating.cpp
+index 9f908b251e0425a5c17cd9226015f6861a18c96b..7697a3e4bf541aa3d435fd634ea031fcd75c6022 100644
+--- a/src/view/view_floating.cpp
++++ b/src/view/view_floating.cpp
+@@ -216,20 +216,29 @@ namespace umbriel {
+     return true;
+   }
+ 
+-  bool View::moveFloatingBy(int deltaX, int deltaY) {
++  std::optional<FloatingPoint> View::floatingMoveByTarget(int deltaX, int deltaY, const wlr_box& usable) const {
+     if (!m_mapped || m_tiled || scheduledFullscreen() || currentFullscreen()) {
+-      return false;
++      return std::nullopt;
+     }
+-    const wlr_box& geo = geometryBox();
+-    const wlr_box usable = floatingUsableArea();
++    const wlr_box geo = geometryBox();
+     if (usable.width <= 0 || usable.height <= 0 || geo.width <= 0 || geo.height <= 0) {
++      return std::nullopt;
++    }
++    const auto add = [](int origin, int delta) {
++      return static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(origin) + delta, INT_MIN, INT_MAX));
++    };
++    return clampFloatingOrigin({add(layoutTargetX(), deltaX), add(layoutTargetY(), deltaY)}, geo, usable);
++  }
++
++  bool View::moveFloatingBy(int deltaX, int deltaY) {
++    const wlr_box usable = floatingUsableArea();
++    const auto origin = floatingMoveByTarget(deltaX, deltaY, usable);
++    if (!origin) {
+       return false;
+     }
+-    FloatingPoint origin = {.x = layoutTargetX() + deltaX, .y = layoutTargetY() + deltaY};
+-    origin = clampFloatingOrigin(origin, geo, usable);
+     clearRegionState();
+-    animateTo(origin.x, origin.y);
+-    m_floating.rememberPositionFraction(origin, usable);
++    animateTo(origin->x, origin->y);
++    m_floating.rememberPositionFraction(*origin, usable);
+     return true;
+   }
+ 
+diff --git a/tests/harness/anland_touch.py b/tests/harness/anland_touch.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..421624760d433acd963ccd6d2abeb982d9e13422
+--- /dev/null
++++ b/tests/harness/anland_touch.py
+@@ -0,0 +1,409 @@
++#!/usr/bin/env python3
++"""Run on an Anland target: python3 anland_touch.py BUNDLE SEAT_LOG_CLIENT.
++
++BUNDLE contains umbriel, display_daemon, and lib/libdisplay_consumer.so.
++Uses the legacy single-slot consumer ABI and a private socket, never the live seat.
++"""
++import ctypes as c
++import fcntl
++import json
++import mmap
++import os
++from pathlib import Path
++import select
++import struct
++import subprocess
++import sys
++import tempfile
++import time
++from contextlib import ExitStack
++
++CONFIG = '''
++[general]
++xwayland = false
++show_cheatsheet = false
++autostart = []
++[animation]
++enabled = false
++[appearance]
++border_width = 0
++outer_border_width = 0
++corner_radius = 0
++[appearance.title_bar]
++mode = "off"
++[appearance.shadow]
++enabled = false
++[overview]
++zoom = 0.5
++shortcuts = false
++background_blur = false
++[[window_rule]]
++match.title = "^touch-probe$"
++default_floating = true
++default_floating_size_px = { width = 180, height = 140 }
++default_position = { x = 40, y = 60, anchor = "top_left" }
++[[input.touch.gestures]]
++kind = "swipe"
++fingers = 2
++direction = "right"
++threshold = 32
++action = "window-move-by 160 0"
++[[input.touch.gestures]]
++kind = "edge_swipe"
++fingers = 3
++direction = "up"
++edge = "bottom"
++threshold = 32
++action = "overview-open"
++[[input.touch.gestures]]
++kind = "swipe"
++fingers = 3
++direction = "up"
++threshold = 32
++action = "workspace-next"
++[[input.touch.gestures]]
++kind = "pinch"
++direction = "out"
++fingers = 4
++threshold = 12
++action = "workspace-next"
++[[input.touch.gestures]]
++kind = "rotate"
++direction = "clockwise"
++fingers = 4
++threshold = 30
++action = "workspace-next"
++[[input.touch.gestures]]
++kind = "hold"
++fingers = 4
++threshold = 450
++action = "workspace-next"
++[[window_rule]]
++match.title = "^touch-peer$"
++default_floating = true
++default_floating_size_px = { width = 120, height = 140 }
++default_position = { x = 40, y = 60, anchor = "top_left" }
++'''
++
++
++def until(predicate, label):
++    deadline = time.monotonic() + 8
++    while not predicate():
++        if time.monotonic() >= deadline:
++            raise RuntimeError('timed out: ' + label)
++        time.sleep(.02)
++
++
++class Consumer:
++    width, height, stride = 512, 320, 2048
++
++    def __init__(self, lib, socket, stack):
++        self.lib = c.CDLL(str(lib), use_errno=True)
++        self.ctx = c.c_void_p()
++        # Declare pointer arguments explicitly: this test runs on LP64.
++        ctx = c.c_void_p
++        for name, args in {
++            'connect_to_deamon': [c.POINTER(ctx), c.c_char_p],
++            'set_screen_info': [ctx] + [c.c_uint32] * 4,
++            'push_dmabufs': [ctx, c.POINTER(c.c_int), ctx, c.c_int],
++            'select_dmabuf': [ctx, c.c_int], 'refresh_done': [ctx, c.c_int],
++            'release_dmabuf': [ctx], 'push_input_event': [ctx, ctx], 'disconnect': [ctx],
++        }.items():
++            getattr(self.lib, name).argtypes = args
++        self.lib.disconnect.restype = None
++        self.check(self.lib.connect_to_deamon(c.byref(self.ctx), os.fsencode(socket)), 'attach')
++        stack.callback(self.lib.disconnect, self.ctx)
++        size = self.stride * self.height
++        with open('/dev/dma_heap/system', 'rb', buffering=0) as heap:
++            # DMA_HEAP_IOCTL_ALLOC, struct dma_heap_allocation_data (u64,u32,u32,u64).
++            alloc = bytearray(struct.pack('=QIIQ', size, 0, os.O_RDWR | os.O_CLOEXEC, 0))
++            fcntl.ioctl(heap, 0xc0184800, alloc)
++        fd = struct.unpack_from('=I', alloc, 8)[0]
++        stack.callback(os.close, fd)
++        self.fd = fd
++        self.pixels = stack.enter_context(mmap.mmap(fd, size, access=mmap.ACCESS_READ))
++        layout = struct.pack('=IIIIQI', self.stride, self.width, self.height, 1, 0, 0)
++        self.check(self.lib.set_screen_info(self.ctx, self.width, self.height, 1, 60000), 'set_screen_info')
++        self.check(self.lib.push_dmabufs(self.ctx, c.byref(c.c_int(fd)), layout, 1), 'push_dmabufs')
++
++    @staticmethod
++    def check(result, operation):
++        if result != 0:
++            raise RuntimeError(f'{operation}: {result}, errno={c.get_errno()}')
++
++    def bounds(self):
++        # Take a completed frame and find the solid client interior.
++        def select_slot():
++            rc = self.lib.select_dmabuf(self.ctx, 0)
++            if rc < 0 and c.get_errno() == 11:  # FDS_READY pending
++                return False
++            self.check(rc, 'select_dmabuf')
++            return True
++        until(select_slot, 'first consumer slot')
++        fence = self.lib.refresh_done(self.ctx, 3000)
++        if fence < -1:
++            raise RuntimeError(f'frame incomplete: {fence}')
++        if fence >= 0:
++            try:
++                poll = select.poll()
++                poll.register(fence, select.POLLIN)
++                if poll.poll(3000) != [(fence, select.POLLIN)]:
++                    raise RuntimeError('frame fence failed')
++            finally:
++                os.close(fence)
++        # DMA_BUF_IOCTL_SYNC: read access starts with 1 and ends with 1|4.
++        fcntl.ioctl(self.fd, 0x40086200, struct.pack('=Q', 1))
++        frame = self.pixels[:]
++        fcntl.ioctl(self.fd, 0x40086200, struct.pack('=Q', 5))
++        self.check(self.lib.release_dmabuf(self.ctx), 'release_dmabuf')
++        # The client's ARGB8888 word 0xff3388cc is RGB (33,88,cc).
++        # Anland HAL format 1 is DRM ABGR8888: R,G,B,A bytes on this target.
++        # A run avoids cursor/decorations accidentally counting as client pixels.
++        run = bytes.fromhex('3388ccff') * 16
++        x0, y0, x1, y1 = self.width, self.height, 0, 0
++        for y in range(self.height):
++            start = y * self.stride
++            end = start + self.width * 4
++            left = frame.find(run, start, end)
++            if left >= 0:
++                right = frame.rfind(run, left, end) + len(run)
++                x0 = min(x0, (left - start) // 4)
++                x1 = max(x1, (right - start) // 4)
++                y0 = min(y0, y)
++                y1 = y + 1
++        return (x0, y0, x1 - x0, y1 - y0) if y1 else None
++
++    def event(self, record):
++        self.check(self.lib.push_input_event(self.ctx, record), 'push_input_event')
++
++    def contacts(self, action, ids, dx=0, *, x=80, y=100, dy=0):
++        self.points(action, ((contact, x + dx + contact * 8, y + dy) for contact in ids))
++
++    def points(self, action, positions):
++        for contact, x, y in positions:
++            self.event(struct.pack('=Iiffi', 1, action, x, y, contact))
++        self.event(struct.pack('=I16x', 6))  # one hardware frame for all contacts
++
++    def marker(self):
++        # Keyboard event on the same wire and same wl_display as wl_touch. Its
++        # arrival fences *all* earlier callbacks, including unexpected late ups.
++        for action in (0, 1):
++            self.event(struct.pack('=Iii8x', 2, action, 30))
++
++
++def run(bundle, client, root, stack):
++    env = dict(os.environ, XDG_RUNTIME_DIR=str(root), HOME=str(root),
++               XDG_STATE_HOME=str(root/'state'), XDG_CONFIG_HOME=str(root/'config'),
++               XDG_CACHE_HOME=str(root/'cache'), ANLAND_SOCKET=str(root/'anland.sock'),
++               WLR_BACKENDS='anland', WAYLAND_DISPLAY='unused-private-parent',
++               DBUS_SESSION_BUS_ADDRESS=f'unix:path={root}/no-bus',
++               DBUS_SYSTEM_BUS_ADDRESS=f'unix:path={root}/no-system-bus',
++               LD_LIBRARY_PATH=str(bundle/'lib') + ':' + os.environ.get('LD_LIBRARY_PATH', ''))
++    for key in ('DISPLAY', 'WAYLAND_SOCKET', 'UMBRIEL_SOCKET', 'NOTIFY_SOCKET', 'SYSTEMD_EXEC_PID', 'UMBRIEL_DINIT_READY_FD'):
++        env.pop(key, None)
++
++    def start(argv, log, *, stdin=None, **overrides):
++        output = stack.enter_context((root/log).open('w'))
++        proc = subprocess.Popen(argv, stdin=stdin, stdout=output, stderr=subprocess.STDOUT, env=env | overrides)
++        if proc.stdin is not None:
++            stack.callback(proc.stdin.close)
++        def stop():
++            if proc.poll() is None:
++                proc.kill()
++            proc.wait(timeout=3)
++        stack.callback(stop)
++        return proc
++
++    start([bundle/'display_daemon', env['ANLAND_SOCKET']], 'daemon.log')
++    until((root/'anland.sock').is_socket, 'private display daemon')
++    (root/'config.toml').write_text(CONFIG)
++    start([bundle/'umbriel', '-c', root/'config.toml'], 'compositor.log')
++    socket = root/'umbriel-wayland-0.sock'
++    until(socket.is_socket, 'private compositor IPC')
++    env['UMBRIEL_SOCKET'] = str(socket)
++    device = Consumer(bundle/'lib/libdisplay_consumer.so', root/'anland.sock', stack)
++    device.bounds()  # finish attachment before mapping a surface or sending input
++    def observer(title, log):
++        return start([client, title], log, stdin=subprocess.PIPE, WAYLAND_DISPLAY=str(root/'wayland-0'),
++                     LOG_TOUCH_INPUT='1', REDRAW_CONTROL='1')
++
++    primary = observer('touch-probe', 'client.log')
++    def observe(label, accept):
++        observed = []
++        def reached():
++            box = device.bounds()
++            if not observed or box != observed[-1]:
++                observed.append(box)
++            return accept(box)
++        try:
++            until(reached, label)
++        finally:
++            print(f'{label}: sampled boxes {observed}', flush=True)
++        return observed[-1]
++
++    def at(x):
++        return observe(f'window edge x={x}', lambda b: b and abs(b[0] - x) <= 2)
++    at(40)
++    def windows():
++        return json.loads(subprocess.check_output([bundle/'umbriel', 'windows', '--json'], env=env, timeout=3))
++    def committed(x):
++        snapshot = windows()
++        assert any(w['title'] == 'touch-probe' and w['floating'] and w['x'] == x for w in snapshot), snapshot
++        print(f'committed window x={x}', flush=True)
++    committed(40)
++    markers = 0
++    def stream(expected=None):
++        nonlocal markers
++        device.marker()
++        markers += 1
++        def lines():
++            return (root/'client.log').read_text().splitlines()
++        key = 'keyboard-key code=30 state=released'
++        until(lambda: lines().count(key) == markers, 'input delivery barrier')
++        segment = []
++        for line in lines():
++            if line == key:
++                last, segment = segment, []
++            elif line.startswith('touch-') and line not in ('touch-bound', 'touch-frame'):
++                segment.append(line)
++        print('Wayland touch stream:', last, flush=True)
++        if expected is not None:
++            assert last == expected, (last, expected)
++        return last
++
++    # No one-finger binding: a long drag remains ordinary wl_touch.
++    device.contacts(0, [1]); device.contacts(2, [1], 90); device.contacts(1, [1])
++    ordinary = stream()
++    assert len(ordinary) == 3, ordinary
++    down, motion, up = (event.split() for event in ordinary)
++    assert down[0] == 'touch-down' and motion == ['touch-motion', down[1]] and up == ['touch-up', down[1]], ordinary
++    for complete in (False, True):
++        device.contacts(0, [1, 2]); device.contacts(2, [1, 2], 15)
++        before = stream()
++        assert len(before) == 4, before
++        downs = [event.split() for event in before[:2]]
++        # Wayland contact IDs are assigned by the seat, independently of Anland's wire IDs.
++        assert all(len(e) == 2 and e[0] == 'touch-down' for e in downs) and downs[0][1] != downs[1][1], before
++        motions = {f'touch-motion {e[1]}' for e in downs}
++        assert set(before[2:]) == motions, before
++        at(40)  # Below threshold: neither takeover nor preview.
++        device.contacts(2, [1, 2], 64); at(104)
++        # Motion from the claiming frame may precede cancel, but never follow it.
++        claim = stream()
++        assert claim[-1:] == ['touch-cancel'], claim
++        assert all(event in motions for event in claim[:-1]), claim
++        device.contacts(2, [1, 2], 38); at(78)  # reverse while still claimed
++        if complete:
++            device.contacts(2, [1, 2], 70); at(110)
++        else:
++            device.contacts(2, [1, 2], 16)
++        device.contacts(1, [1]); device.contacts(2, [2], 100); device.contacts(1, [2])
++        stream([])  # no second cancel, motion or up for *either* claimed ID
++        end = 200 if complete else 40
++        at(end); committed(end)
++
++    def vertical(action, origin, travel=0):
++        device.contacts(action, [1, 2, 3], x=220, y=origin, dy=-travel)
++
++    desktop = at(200)
++    bottom = desktop[1] + desktop[3]
++    def active_workspace():
++        groups = json.loads(subprocess.check_output([bundle/'umbriel', 'workspaces', '--json'], env=env, timeout=3))
++        return next(w['name'] for w in groups if w['output'] == 'ANLAND-1' and w['active'])
++
++    original = active_workspace()
++    vertical(0, 160)
++    vertical(2, 160, 80)
++    forward = observe('workspace held', lambda b: b and b[1] + b[3] < bottom - 8)
++    vertical(2, 160, 40)
++    observe('workspace reversed', lambda b: b and forward[1] + forward[3] + 4 < b[1] + b[3] < bottom - 4)
++    assert active_workspace() == original
++    vertical(1, 160, 40)
++    observe('workspace released', lambda b: b is None)
++    assert active_workspace() != original
++    subprocess.run([bundle/'umbriel', 'msg', 'workspace-switch', str(original)], env=env, check=True, timeout=3)
++    observe('workspace restored', lambda b: b == desktop)
++
++    # The edge binding takes priority over the generic three-finger workspace swipe.
++    # Measure the visible width of the card while held, on reversal and after release.
++    width = desktop[2]
++    vertical(0, 315)
++    vertical(2, 315, 120)
++    forward = observe('overview held', lambda b: b and width / 2 + 2 < b[2] < width - 8)
++    vertical(2, 315, 60)
++    observe('overview reversed', lambda b: b and forward[2] + 3 < b[2] < width - 3)
++    vertical(1, 315, 60)
++    observe('overview opened', lambda b: b and abs(b[2] - width / 2) <= 2)
++    assert active_workspace() == original
++    subprocess.run([bundle/'umbriel', 'msg', 'overview-close'], env=env, check=True, timeout=3)
++    observe('overview closed', lambda b: b == desktop)
++
++    # Prove the other bindings dispatch through the same consumer path. A
++    # pinch or rotation acts on release. A hold fires without another frame.
++    square = [(-16, -16), (16, -16), (16, 16), (-16, 16)]
++    def shape(action, points):
++        device.points(action, ((i, 270 + x, 130 + y) for i, (x, y) in enumerate(points, 1)))
++
++    for kind, displaced in [('pinch', [(2*x, 2*y) for x, y in square]),
++                            ('rotate', [(-y, x) for x, y in square]), ('hold', None)]:
++        def cancel_count():
++            return (root/'client.log').read_text().splitlines().count('touch-cancel')
++        start_count = cancel_count()
++        shape(0, square)
++        if displaced is not None:
++            shape(2, displaced)
++        until(lambda: cancel_count() == start_count + 1, f'{kind} takeover')
++        if displaced is not None:
++            assert active_workspace() == original, f'{kind} ran before release'
++            shape(1, displaced)
++        until(lambda: active_workspace() != original, f'{kind} workspace action')
++        if displaced is None:
++            shape(1, square)
++        print(f'{kind}: cancel count +1 and workspace {original} -> {active_workspace()}', flush=True)
++        subprocess.run([bundle/'umbriel', 'msg', 'workspace-switch', str(original)], env=env, check=True, timeout=3)
++        observe(f'{kind} restored', lambda b: b == desktop)
++
++    # Two contacts on the first process and one on a second process. wl_touch.cancel
++    # is client-wide, so each client must receive exactly one, including the one
++    # with two contacts. A wire key followed by a Wayland roundtrip on each client
++    # fences the completed sequence before inspecting either log.
++    peer = observer('touch-peer', 'peer.log')
++    at(40)
++    logs = [root/'client.log', root/'peer.log']
++    offsets = [path.stat().st_size for path in logs]
++    def split(action, travel):
++        device.points(action, ((7, 240, 160 - travel), (8, 260, 160 - travel), (9, 80, 160 - travel)))
++
++    split(0, 0)
++    split(2, 10)
++    split(2, 80)
++    split(2, 10)  # roll the workspace back before releasing all three contacts
++    split(1, 10)
++    device.marker()
++    key = 'keyboard-key code=30 state=released'
++    def segment(i):
++        with logs[i].open('rb') as log:
++            log.seek(offsets[i])
++            return log.read().decode().splitlines()
++    until(lambda: any(key in segment(i) for i in (0, 1)), 'cross-client input barrier')
++    for proc in (primary, peer):
++        proc.stdin.write(b'r')
++        proc.stdin.flush()
++    for i, count in enumerate((2, 1)):
++        until(lambda: 'redrawn' in segment(i), 'observer Wayland roundtrip')
++        events = [line for line in segment(i) if line.startswith('touch-') and line not in ('touch-bound', 'touch-frame')]
++        print(f'{logs[i].name} shared gesture: {events}', flush=True)
++        assert len({e for e in events if e.startswith('touch-down ')}) == count, events
++        assert events.count('touch-cancel') == 1 and events[-1] == 'touch-cancel', events
++        assert not any(e.startswith('touch-up ') for e in events), events
++    assert active_workspace() == original
++
++
++if __name__ == '__main__':
++    if len(sys.argv) != 3:
++        sys.exit(__doc__)
++    root = Path(tempfile.mkdtemp(prefix='utouch.'))
++    print('Private logs:', root, flush=True)
++    with ExitStack() as stack:
++        run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), root, stack)
++    print('PASS: ordinary wl_touch, single cancel, reversible window, workspace and overview gestures')
+diff --git a/tests/harness/clients/seat_log_client.cpp b/tests/harness/clients/seat_log_client.cpp
+index 00e6cb038bf1ec2e01f3ffb9edba642075ab4d81..cab0b8ac5266b25f3d66e793e29814041dd82aaf 100644
+--- a/tests/harness/clients/seat_log_client.cpp
++++ b/tests/harness/clients/seat_log_client.cpp
+@@ -9,6 +9,7 @@
+ // and p to report pointer position; it also logs relative motion during client locks.
+ // SHORTCUTS_INHIBIT_CONTROL accepts i/u to create/destroy a shortcut inhibitor.
+ // REDRAW_CONTROL accepts a byte on stdin to commit another frame at the current size.
++// LOG_TOUCH_INPUT binds wl_touch and records the contact stream, including cancels.
+ // TEXT_INPUT_LATE_STATE (with ENABLE_TEXT_INPUT) sets surrounding text and content type in a
+ // commit after the one that enables the text input, as Chromium does.
+ 
+@@ -66,6 +67,7 @@ namespace {
+     zwp_confined_pointer_v1* confined = nullptr;
+     wl_pointer* pointer = nullptr;
+     wl_keyboard* keyboard = nullptr;
++    wl_touch* touch = nullptr;
+     wl_surface* surface = nullptr;
+     xdg_surface* xdgSurface = nullptr;
+     xdg_toplevel* toplevel = nullptr;
+@@ -343,10 +345,33 @@ namespace {
+ #endif
+   };
+ 
++  constexpr wl_touch_listener kTouchListener = {
++      .down = [](void*, wl_touch*, uint32_t, uint32_t, wl_surface*, int32_t id, wl_fixed_t, wl_fixed_t) {
++        std::println("touch-down {}", id);
++      },
++      .up = [](void*, wl_touch*, uint32_t, uint32_t, int32_t id) { std::println("touch-up {}", id); },
++      .motion = [](void*, wl_touch*, uint32_t, int32_t id, wl_fixed_t, wl_fixed_t) {
++        std::println("touch-motion {}", id);
++      },
++      .frame = [](void*, wl_touch*) { std::println("touch-frame"); },
++      .cancel = [](void*, wl_touch*) { std::println("touch-cancel"); },
++      .shape = nullptr,
++      .orientation = nullptr,
++  };
++
+   // The harness creates and destroys virtual input devices while the client
+   // runs, so capabilities appear and disappear rather than staying constant.
+   void seatCapabilities(void* data, wl_seat* seat, uint32_t capabilities) {
+     auto& state = *static_cast<State*>(data);
++    const bool hasTouch = (capabilities & WL_SEAT_CAPABILITY_TOUCH) != 0;
++    if (hasTouch && state.touch == nullptr && std::getenv("LOG_TOUCH_INPUT") != nullptr) {
++      state.touch = wl_seat_get_touch(seat);
++      wl_touch_add_listener(state.touch, &kTouchListener, &state);
++      std::println("touch-bound");
++    } else if (!hasTouch && state.touch != nullptr) {
++      wl_touch_release(state.touch);
++      state.touch = nullptr;
++    }
+     const bool hasPointer = (capabilities & WL_SEAT_CAPABILITY_POINTER) != 0;
+     if (hasPointer && state.pointer == nullptr) {
+       state.pointer = wl_seat_get_pointer(seat);
+diff --git a/tests/meson.build b/tests/meson.build
+index 70ec127df4790083254d974662f16e35bba22581..2823a468a4b52e66deca1bb4160e65ee92dbdcbc 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -3,6 +3,7 @@
+ unit_tests = [
+   ['overview-navigation', ['unit/overview_navigation.cpp'], []],
+   ['gesture-physics', ['unit/gesture_physics.cpp'], []],
++  ['touch-recognizer', ['unit/touch_recognizer.cpp'], []],
+   ['overview-preview-geometry', ['unit/overview_preview_geometry.cpp'], [umbriel_core_dep]],
+   ['presented-crop', ['unit/presented_crop.cpp'], []],
+   ['scene-node', ['unit/scene_node.cpp'], []],
+diff --git a/tests/unit/config_change.cpp b/tests/unit/config_change.cpp
+index 48ee87c06791d7b134790d7bb48afbf60ba459dd..29b7d38bd74092aeeb749dcb09341e5d11bf2dc9 100644
+--- a/tests/unit/config_change.cpp
++++ b/tests/unit/config_change.cpp
+@@ -1200,6 +1200,15 @@ UMBRIEL_TEST(effectActionRootChangesDrivePreparation) {
+   CHECK(ConfigEffects::between(before, after).effects);
+ }
+ 
++UMBRIEL_TEST(touchEffectActionsTriggerEffectPreparationOnReload) {
++  Config before;
++  Config after = before;
++  CHECK(umbriel::parseAction("effect-screen-set night", after.input.touch.gestures.front().action));
++  CHECK(umbriel::configuredEffectActionRoots(after) == std::vector<std::string>({"night"}));
++  CHECK(ConfigEffects::between(before, after).effects);
++  CHECK(ConfigEffects::between(after, before).effects);
++}
++
+ UMBRIEL_TEST(effectActionRootsAreUniqueAcrossKeybindsAndCorners) {
+   Config config;
+   config.keybinds.clear();
+diff --git a/tests/unit/config_load.cpp b/tests/unit/config_load.cpp
+index acecfe57005eb68d92b78b02d95a9cf2df6e48d7..67d1f8eb4d05b4a6861e4f390d2eeeeaefd44730 100644
+--- a/tests/unit/config_load.cpp
++++ b/tests/unit/config_load.cpp
+@@ -124,6 +124,104 @@ namespace {
+   };
+ } // namespace
+ 
++UMBRIEL_TEST(touchGestureBindingsLoadReplaceDefaultsAndMergeIncludes) {
++  using enum umbriel::TouchGestureKind;
++  using enum umbriel::KeybindAction;
++  TempConfig file;
++  auto& store = umbriel::configStore();
++  store.setRootPath(file.path(), true);
++  file.write("[input.touch]\nmap_to_output = 'panel'\n");
++  CHECK(store.reload().success);
++  CHECK_EQ(store.config().input.touch.gestures.size(), 3U);
++  file.writeInclude(R"(
++[[input.touch.gestures]]
++kind = 'edge_swipe'
++edge = 'left'
++direction = 'right'
++fingers = 2
++action = 'overview-open'
++)");
++  const std::string include = "[include]\nfiles = ['" + file.includeName() + "']\n";
++  file.write(include + R"(
++[input.touch]
++map_to_output = 'panel'
++[[input.touch.gestures]]
++kind = 'swipe'
++direction = 'left'
++fingers = 3
++threshold = 32
++sensitivity = 1.5
++action = 'window-move-by -160 0'
++[[input.touch.gestures]]
++kind = 'hold'
++fingers = 4
++action = 'workspace-next'
++[[input.touch.gestures]]
++kind = 'rotate'
++direction = 'counterclockwise'
++fingers = 2
++action = 'overview-close'
++[[input.touch.gestures]]
++kind = 'pinch'
++direction = 'out'
++fingers = 2
++action = 'effect-window-set example'
++[effects.preset.example]
++kind = 'window'
++)" "shader = '" UMBRIEL_SOURCE_ROOT "/examples/effects/window/scanlines/shader.glsl'\n");
++  CHECK(store.reload().success);
++  CHECK(store.diagnostics().empty());
++  const auto& touch = store.config().input.touch;
++  CHECK_EQ(touch.mapToOutput, "panel");
++  CHECK_EQ(touch.gestures.size(), 5U);
++  if (touch.gestures.size() == 5) {
++    CHECK_EQ(touch.gestures[0].kind, EdgeSwipe);
++    CHECK_EQ(touch.gestures[0].edge, umbriel::TouchGestureEdge::Left);
++    CHECK_EQ(touch.gestures[1].action.action, WindowMoveBy);
++    CHECK_EQ(touch.gestures[1].threshold, 32);
++    CHECK_EQ(touch.gestures[1].sensitivity, 1.5);
++    CHECK_EQ(touch.gestures[2].threshold, 500);
++    CHECK_EQ(touch.gestures[3].threshold, 20);
++    CHECK_EQ(touch.gestures[4].action.action, EffectWindowSet);
++  }
++  file.write(include + "[input.touch]\ngestures = []\n");
++  CHECK(store.reload().success);
++  CHECK(store.config().input.touch.gestures.empty());
++}
++
++UMBRIEL_TEST(invalidTouchBindingsAreDiagnosedAndDroppedIndividually) {
++  TempConfig file;
++  auto& store = umbriel::configStore();
++  store.setRootPath(file.path(), true);
++  std::string entries = "[input.touch]\ngestures = [\n";
++  for (const char* entry : {
++           "kind='hold', fingers=2, action='workspace-next'",
++           "kind='twist', fingers=2, action='workspace-next'",
++           "kind='pinch', fingers=1, direction='out', action='workspace-next'",
++           "kind='rotate', fingers=2, direction='up', action='workspace-next'",
++           "kind='edge_swipe', fingers=2, edge='top', direction='up', action='workspace-next'",
++           "kind='swipe', fingers=3, edge='left', direction='right', action='workspace-next'",
++           "kind='hold', fingers=2, direction='in', action='workspace-next'",
++           "kind='hold', fingers=11, action='workspace-next'",
++           "kind='hold', fingers=2, threshold=nan, action='workspace-next'",
++           "kind='hold', fingers=2, sensitivity=0, action='workspace-next'",
++           "kind='hold', fingers=2, action='window-move-by 8'",
++           "kind='hold', fingers=2, action='effect-window-set unknown'",
++           "kind='hold', fingers=2, action='scratchpad-window-cycle unknown'",
++           "kind='hold', fingers=2, wrong=true, action='workspace-next'",
++           "kind='hold', fingers=2",
++       }) {
++    entries += std::string("{") + entry + "},\n";
++  }
++  file.write(entries + "]\n");
++  CHECK(store.reload().success);
++  CHECK_EQ(store.config().input.touch.gestures.size(), 1U);
++  for (size_t i = 1; i < 15; ++i) {
++    CHECK(containsDiagnostic(store, "input.touch.gestures[" + std::to_string(i) + "]"));
++  }
++  CHECK(containsDiagnostic(store, "unknown scratchpad"));
++}
++
+ UMBRIEL_TEST(defaultConfigLookupPrefersUserThenSystem) {
+   const TempConfigTree tree;
+   const std::filesystem::path userHome = tree.path("user");
+diff --git a/tests/unit/config_schema.cpp b/tests/unit/config_schema.cpp
+index 7e2b6b322884187c4f2e49e49860ab6c5b352ad7..632549776a708609f2e441a099f76d73a01e03b4 100644
+--- a/tests/unit/config_schema.cpp
++++ b/tests/unit/config_schema.cpp
+@@ -183,6 +183,7 @@ UMBRIEL_TEST(jsonIsSortedAndTyped) {
+   CHECK(roots == std::vector<std::string>({"version", "revision", "options"}));
+   CHECK(json["revision"].is_null());
+   std::string previous;
++  bool sawTouchAction = false;
+   bool sawUnsetKey = false;
+   bool sawReleaseKey = false;
+   bool sawGlobalShortcut = false;
+@@ -197,6 +198,14 @@ UMBRIEL_TEST(jsonIsSortedAndTyped) {
+         umbriel::test::reportFailure(__FILE__, __LINE__, std::format("{} has a non-integer {}", path, bound));
+       }
+     }
++    if (path == "input.touch.gestures[].action") {
++      sawTouchAction = true;
++      CHECK(option["format"] == "action");
++    }
++    if (path == "input.touch.gestures[].kind" || path == "input.touch.gestures[].fingers"
++        || path == "input.touch.gestures[].threshold") {
++      CHECK(!option.contains("default"));
++    }
+     if (path == "input.touchpad.natural_scroll") {
+       sawUnsetKey = true;
+       CHECK(!option.contains("default"));
+@@ -214,6 +223,7 @@ UMBRIEL_TEST(jsonIsSortedAndTyped) {
+       CHECK(!option.contains("default"));
+     }
+   }
++  CHECK(sawTouchAction);
+   CHECK(sawUnsetKey);
+   CHECK(sawReleaseKey);
+   CHECK(sawGlobalShortcut);
+diff --git a/tests/unit/touch_recognizer.cpp b/tests/unit/touch_recognizer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7121ab63eb900561f525e8d2b4516a3e41c03ca5
+--- /dev/null
++++ b/tests/unit/touch_recognizer.cpp
+@@ -0,0 +1,183 @@
++#include "check.h"
++#include "input/touch_recognizer.h"
++
++#include <array>
++#include <cmath>
++#include <numbers>
++
++using namespace umbriel;
++namespace {
++  using K = TouchGestureKind;
++  using D = TouchGestureDirection;
++  using E = TouchGestureEdge;
++  using P = TouchRecognizer::Phase;
++  constexpr TouchRecognizer::OutputBox output{250, -400, 800, 600};
++
++  TouchGestureBinding binding(K kind, D direction, int fingers, double threshold, E edge = E::None) {
++    TouchGestureBinding b;
++    b.kind = kind;
++    b.direction = direction;
++    b.edge = edge;
++    b.fingers = fingers;
++    b.threshold = threshold;
++    return b;
++  }
++}
++
++UMBRIEL_TEST(centroidClaimsOnlyAtConfiguredThresholdAndCancelsOnReversal) {
++  std::array bs{binding(K::Swipe, D::Up, 2, 32), binding(K::Swipe, D::Right, 2, 48)};
++  TouchRecognizer r;
++  r.begin(bs, output);
++  r.down(9, 10, 10, 1);
++  r.down(-3, 90, 10, 2);
++  r.motion(-3, 137, 10, 3);
++  r.motion(9, 57, 10, 3);
++  CHECK_EQ(r.frame(3).phase, P::None);
++  r.motion(9, 59, 10, 4);
++  const auto claim = r.frame(4);
++  CHECK_EQ(claim.phase, P::Claim);
++  CHECK_EQ(claim.binding, 1U);
++  CHECK_EQ(claim.progress, 48.0);
++  CHECK_EQ(claim.x, 98.0);
++  r.motion(9, 79, 10, 5);
++  CHECK_EQ(r.frame(5).progress, 58.0);
++  r.motion(9, 71, 10, 6);
++  CHECK_EQ(r.frame(6).progress, 54.0);
++  r.motion(9, 27, 10, 7);
++  CHECK_EQ(r.frame(7).phase, P::Cancel);
++  CHECK_EQ(r.up(9, 8).phase, P::None);
++  CHECK_EQ(r.cancel().phase, P::None);
++}
++
++UMBRIEL_TEST(competingBindingsSelectFirstDeclaredMatchOnTheSameFrame) {
++  const std::array bs{binding(K::Pinch, D::Out, 2, 15), binding(K::Swipe, D::Down, 2, 15)};
++  TouchRecognizer r;
++  r.begin(bs, output);
++  r.down(4, -20, 0, 0);
++  r.down(7, 20, 0, 0);
++  r.motion(7, 50, 30, 1);
++  r.motion(4, -50, 30, 1);
++  const auto claim = r.frame(1);
++  CHECK_EQ(claim.binding, 0U);
++  CHECK_EQ(claim.phase, P::Claim);
++  CHECK_EQ(claim.progress, 30.0);
++  CHECK_EQ(r.up(7, 2).phase, P::End);
++  CHECK_EQ(r.up(4, 2).phase, P::None);
++}
++
++UMBRIEL_TEST(edgeUsesEveryOriginalContactAndLogicalOutputOffset) {
++  const std::array bs{binding(K::EdgeSwipe, D::Right, 2, 24, E::Left), binding(K::Swipe, D::Right, 2, 24)};
++  for (const double x : {249., 250., 274., 275.}) {
++    TouchRecognizer r;
++    r.begin(bs, output);
++    r.down(30, 255, -380, 0);
++    r.down(10, x, -350, 0);
++    r.motion(30, 279, -380, 1);
++    r.motion(10, x + 24, -350, 1);
++    const auto claim = r.frame(1);
++    CHECK_EQ(claim.phase, P::Claim);
++    CHECK_EQ(claim.binding, x >= 250 && x <= 274 ? 0U : 1U);
++  }
++}
++
++UMBRIEL_TEST(twoFingerTranslationUsesOnlyCompleteFramesAndScaleUsesRadiusChange) {
++  for (const auto dir : {D::In, D::Out}) {
++    auto b = binding(K::Pinch, dir, 2, 12);
++    b.sensitivity = 2;
++    TouchRecognizer r;
++    r.begin({&b, 1}, output);
++    r.down(15, -20, 0, 0);
++    r.down(2, 20, 0, 0);
++    CHECK_EQ(r.motion(2, 50, 0, 1).phase, P::None);
++    CHECK_EQ(r.motion(15, 10, 0, 1).phase, P::None);
++    CHECK_EQ(r.frame(1).phase, P::None);
++    const double offset = dir == D::In ? -6 : 6;
++    r.motion(2, 50 + offset, 20, 2);
++    r.motion(15, 10 - offset, 20, 2);
++    const auto claim = r.frame(2);
++    CHECK_EQ(claim.phase, P::Claim);
++    CHECK_NEAR(claim.progress, 12.0, 1e-9);
++    CHECK_EQ(r.up(15, 3).phase, P::End);
++  }
++}
++
++UMBRIEL_TEST(rotationUnwrapsBothDirectionsAcrossPiWithTranslationAndScaling) {
++  for (const double sign : {-1., 1.}) {
++    const auto b = binding(K::Rotate, sign > 0 ? D::Clockwise : D::Counterclockwise, 2, 180);
++    TouchRecognizer r;
++    r.begin({&b, 1}, output);
++    r.down(92, 10, 0, 0);
++    r.down(17, -10, 0, 0);
++    uint32_t t = 0;
++    for (const double angle : {80., 170., 195., 230., 200.}) {
++      const double rad = sign * angle * std::numbers::pi / 180;
++      const double x = 20 * std::cos(rad), y = 20 * std::sin(rad);
++      ++t;
++      r.motion(17, 300 - x, 80 - y, t);
++      r.motion(92, 300 + x, 80 + y, t);
++      const auto e = r.frame(t);
++      CHECK_EQ(e.phase, angle < 180 ? P::None : angle == 195 ? P::Claim : P::Update);
++      if (angle >= 180) {
++        CHECK_NEAR(e.progress, angle, 1e-6);
++      }
++    }
++  }
++}
++
++UMBRIEL_TEST(stationaryHoldUsesDeadlineAcrossWrapAndDrainsAfterFirstLift) {
++  const auto b = binding(K::Hold, D::None, 2, 50);
++  TouchRecognizer r;
++  r.begin({&b, 1}, output);
++  r.down(6, 10, 30, UINT32_MAX - 40);
++  CHECK(!r.deadline());
++  r.down(42, 50, 30, UINT32_MAX - 30);
++  CHECK(r.deadline() == 19U);
++  CHECK_EQ(r.timer(18).phase, P::None);
++  const auto claim = r.timer(19);
++  CHECK_EQ(claim.phase, P::Claim);
++  CHECK_EQ(claim.progress, 50.0);
++  CHECK_EQ(claim.x, 30.0);
++  CHECK(!r.deadline());
++  CHECK_EQ(r.timer(20).phase, P::None);
++  CHECK_EQ(r.up(6, 21).phase, P::End);
++  CHECK_EQ(r.up(42, 22).phase, P::None);
++  r.begin({&b, 1}, output);
++  r.down(6, 20, 20, 1);
++  r.down(42, 40, 20, 2);
++  r.motion(6, 30, 20, 3);
++  r.motion(6, 20, 20, 4);
++  CHECK(!r.deadline());
++  CHECK_EQ(r.timer(1000).phase, P::None);
++}
++
++UMBRIEL_TEST(regroupRebasesBeforeClaimAndExtraContactOrUnknownIdCancelsWinner) {
++  const auto b = binding(K::Swipe, D::Left, 2, 25);
++  for (int scenario = 0; scenario < 3; ++scenario) {
++    TouchRecognizer r;
++    r.begin({&b, 1}, output);
++    r.down(1, 400, 120, 0);
++    r.motion(1, 200, 120, 1);
++    CHECK_EQ(r.frame(1).phase, P::None);
++    r.down(2, 600, 120, 2);
++    r.motion(1, 199, 120, 3);
++    CHECK_EQ(r.frame(3).phase, P::None);
++    r.motion(2, 550, 120, 4);
++    CHECK_EQ(r.frame(4).phase, P::Claim);
++    if (scenario == 0) {
++      CHECK_EQ(r.down(3, 300, 100, 5).phase, P::Cancel);
++    } else if (scenario == 1) {
++      CHECK_EQ(r.motion(19, 0, 0, 5).phase, P::Cancel);
++    } else {
++      r.motion(2, 599, 120, 5);
++      CHECK_EQ(r.up(1, 5).phase, P::Cancel);
++    }
++    CHECK_EQ(r.frame(6).phase, P::None);
++    CHECK_EQ(r.cancel().phase, P::None);
++    r.begin({&b, 1}, output);
++    r.down(1, 100, 55, 0);
++    r.up(1, 2);
++    CHECK_EQ(r.frame(2).phase, P::None);
++  }
++}
++
++int main() { return RUN_TESTS(); }

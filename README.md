@@ -22,6 +22,10 @@ Run `./background-effect.sh "$PWD"` to check the [Wayland background-effect prot
 
 Run `./soft-keyboard.sh "$PWD"` to check Android IME text delivery on a private socket. It sends `中文🙂` over the v5 consumer API without a Linux input method. The probe also sends invalid UTF-8 and an embedded NUL, then disconnects during an unfinished commit and checks the next ordinary key after reconnect.
 
+From the bundle directory, run `python3 anland_touch.py "$PWD" "$PWD/seat-log-client"` to exercise `[[input.touch.gestures]]`. The probe starts a private daemon and compositor, sends Anland touch frames, records Wayland events in two clients, and samples completed DMA-BUF pixels while contacts move and reverse. It prints the private log directory at startup.
+
+On Android, open **Settings → Touchpad & Mouse** and turn **Touchpad Mode (relative movement)** **off** for absolute multitouch. The consumer forwards each finger's coordinates and ID, then sends a touch frame. With the switch on, one finger drives the pointer and two-finger scrolling produces scroll events. Start gestures on the desktop outside HUD controls. Android can intercept system gestures before the app receives them. The optional root-backed immersive input source **Anland takes the devices (direct)** can grab the touchscreen. While grabbed, switching off **Touch HUD controls in immersive mode** sends touches over the HUD to the desktop as well. See the [Anland settings guide](https://github.com/NEURAX-FX/anland/blob/d0e2769f4ba2f3f6b382de0b9ee6cde60c2e678b/doc/UserManual/anland_settings_guide.md#touchpad-mode).
+
 For an actual session, have the Anland daemon and Android consumer running, and stop any producer already using that daemon. Connecting a second producer can evict the first. Use a valid private `XDG_RUNTIME_DIR` and the graphics environment normally used by the container. From the bundle directory:
 
 ```sh
@@ -68,6 +72,8 @@ To stop, first `systemctl --user disable --now umbriel-anland.path` if enabled, 
 - Both legacy v5 ready-eventfd and negotiated one-slot GPU staging are supported. A staging draw queues the consumer's release fence on the producer GPU before writing and exports render completion; a no-write handoff forwards the original dependency. A staging import or sync failure retires the session instead of publishing ambiguous pixels. Only legacy permits synchronous render completion. Readiness and render completion are not physical presentation. Only a timestamped consumer report confirms presentation for its submit serial. No HDR, direct scanout, tearing or DPMS is advertised.
 
 ## Verified on MT6989
+
+Patch 0008 passed `anland_touch.py` on MT6989 using a private Anland consumer. A one-finger drag delivered down, motion and up. Below threshold, the client kept its touch stream. After takeover, each affected Wayland client received one cancel and no later motion or up. Completed 512×320 DMA-BUF frames showed the floating window moving from x=40 to 104 and back to 78 while held, then rolling back to 40 or committing to 200. The workspace reversed before release. The Overview card narrowed from 180 to 144 pixels, widened to 162 on reversal, and settled at 90 on release. Pinch, rotate and timed hold each switched workspaces. The probe injected contacts at the Anland v5 protocol boundary. Tested compositor SHA-256 `c5ae2eb62f0cd75fe3bf5e24b72797650d05608b77a111600056e881cc3278e3`.
 
 Patch 0007: `soft-keyboard.sh` passed on MT6989 in both modes. The native client received `中文🙂` once, as `commit_string` followed by `done`. The keyboard-only client decoded all three code points and received the following `KEY_A` with its original keymap. Both clients rejected malformed input and survived a disconnect during a partial record. This verifies the consumer protocol through Wayland delivery, not the Android keyboard UI. Tested `umbriel` SHA-256: `b537ec0427ba655ad11dca1aa4b2223375ee9fb0b97bb09e834a23e11af7749f`.
 

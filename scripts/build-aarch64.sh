@@ -111,8 +111,10 @@ cpp_link_args = ['--sysroot=$sysroot', '-L$gccdir']
 EOF
 build=$buildsrc/build
 meson setup "$build" "$buildsrc" --cross-file "$work/aarch64.ini" --buildtype=release --prefix=/usr \
-    -Danland=enabled -Dtests=disabled -Dharness=disabled
-meson compile -C "$build" -j "$jobs" umbriel
+    -Danland=enabled -Dtests=enabled -Dharness=disabled
+# The standalone wl_touch observer uses public Wayland APIs. Only build this
+# client alongside the release compositor, which keeps harness IPC disabled.
+meson compile -C "$build" -j "$jobs" umbriel seat-log-client
 out=$work/dist
 mkdir -p "$out/lib"
 # Install (not just strip) so Meson removes the build host's SDK RPATH.
@@ -141,5 +143,6 @@ flags=(--sysroot="$sysroot" -O2 -Wall -Wextra "-L$gccdir")
 "$cc" "${flags[@]}" -I"$work/anland" "$root/tests/effect-consumer.c" -L"$work/anland-build" -ldisplay_consumer -o "$out/effect-consumer"
 install -m755 "$work/anland-build/display_daemon" "$root/tests/smoke.sh" "$root/tests/background-effect.sh" "$out/"
 install -m755 "$work/anland-build/libdisplay_consumer.so" "$out/lib/"
+install -m755 "$build/tests/seat-log-client" "$buildsrc/tests/harness/anland_touch.py" "$out/"
 build_soft_keyboard
 printf 'ARM64 runtime: %s (private producer library: %s/lib)\n' "$out/umbriel" "$out"
