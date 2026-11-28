@@ -26,6 +26,31 @@ LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 
 `WLR_BACKENDS=anland` explicitly selects the backend. Without it, normal Umbriel backend selection is unchanged. The two `ANLAND_*` values shown above are defaults. No session service, system driver, wlroots library or kernel replacement is required.
 
+### systemd user session
+
+Run these commands as the **desktop user**, from the extracted bundle. Keep the distribution's `umbriel.service` and session targets: the Anland drop-in replaces only the launch command and environment, leaving `Type=notify` and graphical-session ordering intact. It uses the same patched binary as the smoke test; `/usr/bin/umbriel` is not replaced.
+
+```sh
+runtime="$HOME/.local/lib/umbriel-anland"
+units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+install -Dm755 umbriel "$runtime/umbriel"
+install -Dm755 lib/libdisplay_producer.so "$runtime/lib/libdisplay_producer.so"
+install -Dm644 systemd/user/umbriel.service.d/20-anland.conf "$units/umbriel.service.d/20-anland.conf"
+install -m644 systemd/user/umbriel-anland.path "$units/"
+# Only on systems without the upstream units, also install them from the bundle:
+# install -m644 systemd/user/umbriel.service systemd/user/umbriel-*.target "$units/"
+systemctl --user daemon-reload
+systemd-analyze --user verify umbriel.service umbriel-anland.path
+```
+
+Installation does not start a compositor. Leave Niri's path unit disabled and stop any other producer before choosing **one** activation mode:
+
+- Start manually: `systemctl --user start umbriel.service`.
+- Start automatically when `/run/display.sock` exists: `systemctl --user enable --now umbriel-anland.path`. The socket belongs to Anland; this unit watches it, not listens on it. If you change `ANLAND_SOCKET`, update `PathExists` as well.
+- Inspect: `systemctl --user status umbriel.service` or `journalctl --user -u umbriel.service -b`. An active service means Wayland is ready, not that an Android consumer has attached.
+
+To stop, first `systemctl --user disable --now umbriel-anland.path` if enabled, then `systemctl --user stop umbriel.service`. Otherwise the existing socket can trigger the service again. To restore the distribution service, remove only `umbriel.service.d/20-anland.conf` and `umbriel-anland.path` from the user unit directory and run `systemctl --user daemon-reload`.
+
 ## Scope
 
 - One SDR output, `ANLAND-1`. The consumer supplies its geometry, refresh and DMA-BUF pool. No fake monitor before a writable slot arrives. Consumer loss removes the output and input devices; a new session imports a fresh pool.

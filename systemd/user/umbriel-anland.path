@@ -1,0 +1,9 @@
+[Unit]
+Description=Start Umbriel when the Anland display socket is available
+
+[Path]
+PathExists=/run/display.sock
+Unit=umbriel.service
+
+[Install]
+WantedBy=default.target

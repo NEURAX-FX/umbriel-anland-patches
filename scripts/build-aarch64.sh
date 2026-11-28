@@ -95,6 +95,10 @@ out=$work/dist
 mkdir -p "$out/lib"
 aarch64-linux-gnu-strip --strip-unneeded -o "$out/umbriel" "$build/umbriel"
 install -m 755 "$stage/usr/lib64/libdisplay_producer.so" "$out/lib/"
+units=$out/systemd/user
+install -Dm644 "$root/systemd/user/umbriel.service.d/20-anland.conf" "$units/umbriel.service.d/20-anland.conf"
+install -m644 "$build/umbriel.service" "$buildsrc/data/umbriel-session.target" "$buildsrc/data/umbriel-shutdown.target" \
+    "$root/systemd/user/umbriel-anland.path" "$units/"
 # Ship the private GPU smoke tools beside the runtime; no toolchain is
 # required on the target. The tests use the same Anland ABI as the backend.
 testbuild=$work/probes
