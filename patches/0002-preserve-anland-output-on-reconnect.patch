@@ -1,0 +1,289 @@
+From 402339c30f65a4ab3cd56f462bf4d2acb3076357 Mon Sep 17 00:00:00 2001
+From: NEURAX-FX <234716687+NEURAX-FX@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:44:47 +0800
+Subject: [PATCH] backend: keep the Anland desktop alive across consumer
+ reconnects
+
+Suspend the pull transport without unplugging the output or seat. Release held input, borrowed buffers, and outstanding presentation reports before importing a new pool.
+Repaint after the first new slot, use its pool geometry instead of stale daemon dimensions, and render mode changes on the existing output through the configured lock-safe modeset path.
+---
+ src/output/output.cpp       | 22 +++++++++--
+ src/output/output.h         |  3 +-
+ src/server/anland_backend.c | 79 ++++++++++++++++++++++++-------------
+ src/server/anland_input.c   |  9 ++++-
+ src/server/anland_input.h   |  7 ++--
+ 5 files changed, 85 insertions(+), 35 deletions(-)
+
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index 42864a3..ad7fd78 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -796,7 +796,7 @@ namespace umbriel {
+     return mask;
+   }
+ 
+-  bool Output::applyConfiguredState(bool stageGeometry) {
++  bool Output::applyConfiguredState(bool stageGeometry, const OutputMode* backendMode) {
+     if (m_workspaceGroup != nullptr) {
+       m_workspaceGroup->abandonReveal();
+     }
+@@ -829,7 +829,9 @@ namespace umbriel {
+     wlr_output_mode* stagedMode = nullptr;
+     wlr_output_mode* keptLiveMode = nullptr;
+     if (enabled && stageGeometry) {
+-      if (rule != nullptr && rule->mode) {
++      if (backendMode != nullptr) {
++        wlr_output_state_set_custom_mode(&state, backendMode->width, backendMode->height, backendMode->refreshMHz);
++      } else if (rule != nullptr && rule->mode) {
+         if (wlr_output_is_wl(m_output)) {
+           kLog.info("output '{}': mode is ignored in nested sessions", m_output->name);
+         } else {
+@@ -2443,7 +2445,21 @@ namespace umbriel {
+       return;
+     }
+ 
+-    if (!wlr_output_commit_state(m_output, event->state)) {
++    bool committed;
++#if UMBRIEL_HAS_ANLAND
++    if (umbriel_anland_is_backend(m_output->backend) && event->state->committed == WLR_OUTPUT_STATE_MODE
++        && event->state->mode_type == WLR_OUTPUT_STATE_MODE_CUSTOM) {
++      // With a fresh consumer pool there's no safe previous image to attach.
++      // Render the new size (including the lock mask) into the modeset itself.
++      const auto& mode = event->state->custom_mode;
++      const OutputMode requested{mode.width, mode.height, mode.refresh};
++      committed = applyConfiguredState(true, &requested);
++    } else
++#endif
++    {
++      committed = wlr_output_commit_state(m_output, event->state);
++    }
++    if (!committed) {
+       wlr_log(WLR_ERROR, "failed to commit requested output state for '%s'", m_output->name);
+       return;
+     }
+diff --git a/src/output/output.h b/src/output/output.h
+index 31ff94e..82b539f 100644
+--- a/src/output/output.h
++++ b/src/output/output.h
+@@ -43,6 +43,7 @@ namespace umbriel {
+   class View;
+   class WorkspaceGroup;
+   struct OutputIdentity;
++  struct OutputMode;
+   struct OutputRule;
+ 
+   class Output {
+@@ -245,7 +246,7 @@ namespace umbriel {
+     void handleDestroy();
+     // Full configuration stages geometry. Frame-bound HDR transitions reuse
+     // the live geometry and carry a freshly rendered scene buffer.
+-    [[nodiscard]] bool applyConfiguredState(bool stageGeometry = true);
++    [[nodiscard]] bool applyConfiguredState(bool stageGeometry = true, const OutputMode* backendMode = nullptr);
+     bool autoHdrEligible(const View* view) const;
+     View* findAutoHdrCandidate() const;
+     bool configuredVrrEnabled() const;
+diff --git a/src/server/anland_backend.c b/src/server/anland_backend.c
+index 2300489..c1c936e 100644
+--- a/src/server/anland_backend.c
++++ b/src/server/anland_backend.c
+@@ -68,6 +68,8 @@ static void remove_source(struct wl_event_source **src) {
+ static void retire(void *data) {
+     struct backend *b = data;
+     b->retiring = true;
++    b->target = -1;
++    if (b->announced) b->output.frame_pending = true;
+     remove_source(&b->data_source);
+     remove_source(&b->ready_source);
+     wl_event_source_timer_update(b->timer, 1);
+@@ -93,8 +95,12 @@ static bool import_pool(struct backend *b) {
+     if (b->count < 1 || b->count > MAX_BUFS) return false;
+     for (int i = 0; i < b->count; ++i) {
+         struct buf_info info;
+-        if (get_dmabuf_info_at(b->ctx, i, &info) != 0 || info.width != b->width ||
+-            info.height != b->height || info.stride < (uint64_t)b->width * 4) return false;
++        if (get_dmabuf_info_at(b->ctx, i, &info) != 0 || !info.width || !info.height ||
++            info.width > INT_MAX || info.height > INT_MAX || info.stride < (uint64_t)info.width * 4) return false;
++        /* The daemon can supply cached SCREEN_INFO before the next consumer
++         * exists. The buffers, unlike that cache, belong to this connection. */
++        if (i == 0) { b->width = info.width; b->height = info.height; }
++        if (info.width != b->width || info.height != b->height) return false;
+         uint32_t format;
+         switch (info.format) {
+         case 1: format = DRM_FORMAT_ABGR8888; break; /* HAL RGBA */
+@@ -135,7 +141,7 @@ static void presentation(void *data, uint64_t serial, uint64_t ns) {
+ /* A ready token, a completed render and a display timestamp are three
+  * different things. A legacy consumer never reports physical presentation. */
+ static bool submit(struct backend *b, struct wlr_buffer *image, uint64_t revision, bool new_commit) {
+-    if (b->retiring || is_fallback(b->ctx) || b->target < 0 ||
++    if (!image || b->retiring || b->target < 0 || is_fallback(b->ctx) ||
+         b->target != get_selected_idx_raw(b->ctx)) return false;
+     struct slot *s = b->slots[b->target];
+     int fence = -1;
+@@ -212,27 +218,43 @@ static int ready(int fd, uint32_t mask, void *data) {
+         wlr_output_set_description(&b->output, "Anland Android display");
+         b->announced = true;
+         wl_signal_emit_mutable(&b->base.events.new_output, &b->output);
+-        if (!b->retiring && b->output.enabled && b->last) {
+-            b->input = umbriel_anland_input_create(&b->base, OUTPUT_NAME);
+-            if (b->input) {
+-                b->data_source = wl_event_loop_add_fd(b->loop, get_data_fd(b->ctx), WL_EVENT_READABLE, input_ready, b);
+-                if (b->data_source) return 0;
+-            }
++        if (!b->output.enabled || !b->last) {
++            /* Never retain a failed initial enable as the logical desktop. */
++            wlr_log(WLR_ERROR, "Anland: initial output configuration failed");
++            wlr_output_destroy(&b->output);
++            retire(b);
++            return 0;
+         }
+-        wlr_log(WLR_ERROR, "Anland: initial output configuration failed");
+-        retire(b);
+-        return 0;
+     }
+-    if (b->refresh && (int)b->refresh != b->output.refresh) {
+-        /* Stage the refresh on a writable slot and preserve the displayed
+-         * image: a bare modeset would make wlroots allocate a blank buffer. */
++    if (b->retiring) return 0;
++    if (!b->data_source) {
++        if (!b->input) b->input = umbriel_anland_input_create(&b->base, OUTPUT_NAME);
++        if (b->input)
++            b->data_source = wl_event_loop_add_fd(b->loop, get_data_fd(b->ctx), WL_EVENT_READABLE, input_ready, b);
++        if (!b->data_source) { retire(b); return 0; }
++        wlr_log(WLR_INFO, "Anland: consumer attached (%ux%u)", b->width, b->height);
++    }
++    if (b->target < 0) return 0; /* initial enable already submitted this slot */
++    if ((int)b->width != b->output.width || (int)b->height != b->output.height ||
++        (b->refresh && (int)b->refresh != b->output.refresh)) {
++        /* A new pool has no cached scene. Request a rendered modeset on the
++         * existing output instead of presenting pixels from before suspend. */
+         struct wlr_output_state s;
+         wlr_output_state_init(&s);
+         wlr_output_state_set_custom_mode(&s, b->width, b->height, b->refresh);
+-        wlr_output_state_set_buffer(&s, b->last);
++        if (b->last) wlr_output_state_set_buffer(&s, b->last); /* live refresh-only change */
+         wlr_output_send_request_state(&b->output, &s);
+         wlr_output_state_finish(&s);
+-        if (b->retiring || b->target < 0) return 0;
++        if (b->target >= 0) retire(b); /* requested mode was not committed */
++        return 0;
++    }
++    if (!b->last) {
++        /* Damage the first frame even if no client changed while suspended. */
++        pixman_region32_t region;
++        pixman_region32_init_rect(&region, 0, 0, b->width, b->height);
++        struct wlr_output_event_damage damage = { .output = &b->output, .damage = &region };
++        wl_signal_emit_mutable(&b->output.events.damage, &damage);
++        pixman_region32_fini(&region);
+     }
+     wlr_output_send_frame(&b->output);
+     /* No damage: Android still expects a completion for each selected slot.
+@@ -258,9 +280,12 @@ static int input_ready(int fd, uint32_t mask, void *data) {
+ static void end_session(struct backend *b) {
+     remove_source(&b->data_source);
+     remove_source(&b->ready_source);
+-    umbriel_anland_input_destroy(b->input);
+-    b->input = NULL;
+-    if (b->announced) wlr_output_destroy(&b->output);
++    b->target = -1;
++    if (b->announced) b->output.frame_pending = true; /* only a real slot can wake it */
++    if (b->input) umbriel_anland_input_reset(b->input);
++    for (size_t i = 0; i < REPORTS; ++i) {
++        if (b->announced && b->reports[i].serial) send_report(b, b->reports[i].commit, 0);
++    }
+     wlr_buffer_unlock(b->last);
+     b->last = NULL;
+     for (size_t i = 0; i < MAX_BUFS; ++i) {
+@@ -273,7 +298,6 @@ static void end_session(struct backend *b) {
+         b->ctx = NULL;
+     }
+     b->count = 0;
+-    b->target = -1;
+     b->serial = b->revision = 0;
+     memset(b->reports, 0, sizeof(b->reports));
+     b->retiring = false;
+@@ -287,10 +311,9 @@ static int service(void *data) {
+         if (!b->ctx && connect_to_deamon_deferred(&b->ctx, b->socket) == 0)
+             set_pre_release_callback(b->ctx, retire, b);
+         if (b->ctx && try_exit_fallback(b->ctx) == 0) {
+-            uint32_t fmt;
+-            get_screen_info(b->ctx, &b->width, &b->height, &fmt, &b->refresh);
+-            if (!b->width || !b->height || b->width > INT_MAX || b->height > INT_MAX ||
+-                b->refresh > INT_MAX || !import_pool(b)) {
++            uint32_t w, h, fmt;
++            get_screen_info(b->ctx, &w, &h, &fmt, &b->refresh);
++            if (b->refresh > INT_MAX || !import_pool(b)) {
+                 wlr_log(WLR_ERROR, "Anland: unsupported consumer buffer pool");
+                 retire(b); return 0;
+             }
+@@ -302,10 +325,10 @@ static int service(void *data) {
+     } else if (poll_buffer_ready(b->ctx, 0) < 0) {
+         retire(b); return 0;
+     }
+-    if (b->input) {
++    if (b->data_source) {
+         input_ready(-1, 0, b); /* also expires incomplete input or ancillary data */
+     }
+-    if (!b->retiring) wl_event_source_timer_update(b->timer, b->announced ? 1000 : RETRY_MS);
++    if (!b->retiring) wl_event_source_timer_update(b->timer, b->data_source ? 1000 : RETRY_MS);
+     return 0;
+ }
+ 
+@@ -322,6 +345,8 @@ static void destroy(struct wlr_backend *base) {
+     wl_list_remove(&b->loop_destroy.link);
+     remove_source(&b->timer);
+     end_session(b);
++    umbriel_anland_input_destroy(b->input);
++    if (b->announced) wlr_output_destroy(&b->output);
+     wlr_backend_finish(base);
+     close(b->drm_fd);
+     free(b);
+diff --git a/src/server/anland_input.c b/src/server/anland_input.c
+index dd2538f..9404475 100644
+--- a/src/server/anland_input.c
++++ b/src/server/anland_input.c
+@@ -84,6 +84,14 @@ static void neutralize(struct umbriel_anland_input *s) {
+     s->touch_frame_pending = false;
+ }
+ 
++/* The seat outlives the stream. Never carry a held key, touch contact or
++ * partially received extension payload into the next consumer session. */
++void umbriel_anland_input_reset(struct umbriel_anland_input *s) {
++    neutralize(s);
++    s->bytes_left = s->fds_expected = 0;
++    s->failed = false;
++}
++
+ void umbriel_anland_input_destroy(struct umbriel_anland_input *s) {
+     if (!s) return;
+     neutralize(s);
+@@ -245,6 +253,5 @@ int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *c
+     return 0;
+ lost:
+     s->failed = true;
+-    neutralize(s);
+     return -1;
+ }
+diff --git a/src/server/anland_input.h b/src/server/anland_input.h
+index bd43674..81237e3 100644
+--- a/src/server/anland_input.h
++++ b/src/server/anland_input.h
+@@ -12,15 +12,16 @@ extern "C" {
+ struct wlr_backend;
+ struct umbriel_anland_input;
+ 
+-/* One instance per consumer session. Call on the backend's Wayland thread,
++/* One instance per logical output. Call on the backend's Wayland thread,
+  * after publishing the output. NULL output_name selects ANLAND-1. */
+ struct umbriel_anland_input *umbriel_anland_input_create(struct wlr_backend *backend,
+     const char *output_name);
++void umbriel_anland_input_reset(struct umbriel_anland_input *input);
+ void umbriel_anland_input_destroy(struct umbriel_anland_input *input);
+ 
+ /* Sole reader of ctx's input stream. Retry on readiness or a bounded timer.
+- * On -1 or external consumer loss, discard the session and destroy input.
+- * Do not synchronously destroy input from a signal or producer callback. */
++ * On -1 or external consumer loss, reset input before attaching a fresh ctx.
++ * Do not synchronously tear down input from a signal or producer callback. */
+ typedef void (*umbriel_anland_presentation_fn)(void *data, uint64_t serial, uint64_t monotonic_ns);
+ int umbriel_anland_input_dispatch(struct umbriel_anland_input *input, display_ctx *ctx,
+     uint32_t width, uint32_t height, umbriel_anland_presentation_fn presentation, void *data);
