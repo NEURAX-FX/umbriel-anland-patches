@@ -1,2 +1,3 @@
 patches/0001-umbriel-anland-v5.patch
 patches/0002-preserve-anland-output-on-reconnect.patch
+patches/0003-ext-background-effect-v1.patch

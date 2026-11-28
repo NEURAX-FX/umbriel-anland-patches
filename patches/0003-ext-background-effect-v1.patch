@@ -1,0 +1,725 @@
+From 55f9c7b09ebffac8e0a056c704ec615a09667290 Mon Sep 17 00:00:00 2001
+From: NEURAX-FX <234716687+NEURAX-FX@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 15:27:24 +0800
+Subject: [PATCH] protocol: render committed ext-background-effect-v1 blur
+ regions
+
+Keep pending, cached and current regions with wl_surface state; release uniqueness at object destruction without prematurely clearing the current effect.
+Place a clipped live backdrop at each requesting surface in the desktop scene. Refresh mapped and hidden workspaces on capability changes; keep isolated toplevel capture scenes free of compositor backdrops.
+---
+ docs/user/appearance.md                       |   2 +-
+ src/server/server.cpp                         |  25 +-
+ src/server/server.h                           |   3 +
+ src/server/server_events.cpp                  |   6 +-
+ .../checks/protocol/security_context.sh       |   1 +
+ .../umbrielfx/types/background_effect_v1.h    |  31 +++
+ umbrielfx/include/umbrielfx/types/wlr_scene.h |   5 +
+ umbrielfx/internal/types/wlr_scene.h          |   2 +
+ umbrielfx/meson.build                         |  11 +
+ umbrielfx/types/background_effect_v1.c        | 237 ++++++++++++++++++
+ umbrielfx/types/scene/subsurface_tree.c       | 125 +++++++++
+ umbrielfx/types/scene/wlr_scene.c             |   6 +
+ 12 files changed, 442 insertions(+), 12 deletions(-)
+ create mode 100644 umbrielfx/include/umbrielfx/types/background_effect_v1.h
+ create mode 100644 umbrielfx/types/background_effect_v1.c
+
+diff --git a/docs/user/appearance.md b/docs/user/appearance.md
+index a36bf24..5069964 100644
+--- a/docs/user/appearance.md
++++ b/docs/user/appearance.md
+@@ -262,7 +262,7 @@ contrast = 0.9
+ saturation = 1.1
+ ```
+ 
+-`enabled` is the master switch. Individual surfaces still opt in through [window rules](window-rules.md) or [layer rules](layer-rules.md). Blur appears only where a surface is transparent.
++`enabled` is the master switch. Clients can opt in with `ext-background-effect-v1`: a committed region blurs the live content immediately behind that part of the surface, including behind a popup or subsurface. No matching rule is required. Disabling blur, or setting `passes` or `radius` to zero, withdraws the blur capability and stops drawing client effects until it is enabled again. [Window rules](window-rules.md) and [layer rules](layer-rules.md) can independently force blur for content that does not request it.
+ 
+ | Key          | Default | Description                                                    |
+ | ------------ | ------- | -------------------------------------------------------------- |
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index cea4182..326cfaf 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -44,6 +44,7 @@
+ 
+ extern "C" {
+ #include <umbrielfx/render/effect.h>
++#include <umbrielfx/types/background_effect_v1.h>
+ }
+ 
+ #include <algorithm>
+@@ -73,7 +74,7 @@ namespace umbriel {
+     // Security-context clients only receive reviewed, ordinary application
+     // protocols. New globals stay unavailable until they are classified here.
+     // [[security_context_rule]] widens the set for matching clients.
+-    constexpr std::array<std::string_view, 33> kAllowedSecurityContextGlobals{
++    constexpr std::array<std::string_view, 34> kAllowedSecurityContextGlobals{
+         "wl_shm",
+         "wl_drm",
+         "zwp_linux_dmabuf_v1",
+@@ -85,6 +86,7 @@ namespace umbriel {
+         "wp_viewporter",
+         "wp_fractional_scale_manager_v1",
+         "wp_alpha_modifier_v1",
++        "ext_background_effect_manager_v1",
+         "wp_presentation",
+         "wp_tearing_control_manager_v1",
+         "wp_content_type_manager_v1",
+@@ -704,6 +706,17 @@ namespace umbriel {
+     return pid > 0 ? pid : -1;
+   }
+ 
++  void Server::configureBlur() {
++    const auto& blur = config().appearance.blur;
++    wlr_scene_set_blur_data(
++        m_scene, blur.passes, blur.radius, static_cast<float>(blur.noise), static_cast<float>(blur.brightness),
++        static_cast<float>(blur.contrast), static_cast<float>(blur.saturation)
++    );
++    const bool enabled = blur.enabled && blur.passes > 0 && blur.radius > 0;
++    umbrielfx_background_effect_manager_set_enabled(m_backgroundEffectManager, enabled);
++    umbrielfx_scene_set_background_blur_enabled(m_scene, enabled);
++  }
++
+   Server::Server() : m_effects(*this) {
+     m_nested = std::getenv("WAYLAND_DISPLAY") != nullptr
+         || std::getenv("WAYLAND_SOCKET") != nullptr
+@@ -828,11 +841,11 @@ namespace umbriel {
+         throw std::runtime_error("failed to create color-management manager");
+       }
+     }
+-    const Config::Appearance::Blur& blur = config().appearance.blur;
+-    wlr_scene_set_blur_data(
+-        m_scene, blur.passes, blur.radius, static_cast<float>(blur.noise), static_cast<float>(blur.brightness),
+-        static_cast<float>(blur.contrast), static_cast<float>(blur.saturation)
+-    );
++    m_backgroundEffectManager = umbrielfx_background_effect_manager_create(m_display, false);
++    if (m_backgroundEffectManager == nullptr) {
++      throw std::runtime_error("failed to create background-effect manager");
++    }
++    configureBlur();
+     m_sceneLayout = wlr_scene_attach_output_layout(m_scene, m_outputLayout);
+     wlr_scene_set_background_color(m_scene, config().colors.backdrop.data());
+ 
+diff --git a/src/server/server.h b/src/server/server.h
+index fb956c5..c08c88e 100644
+--- a/src/server/server.h
++++ b/src/server/server.h
+@@ -33,6 +33,7 @@
+ #include <vector>
+ #include <wayland-server-core.h>
+ 
++struct umbrielfx_background_effect_manager;
+ struct wlr_allocator;
+ struct wlr_backend;
+ struct wlr_box;
+@@ -685,6 +686,7 @@ namespace umbriel {
+     void updateSeatCapabilities();
+     void beginSessionLock(wlr_session_lock_v1* lock);
+     void recreateRenderer();
++    void configureBlur();
+     void applyConfig(const ConfigEffects& effects);
+     // Recompile every keyboard's keymap from the current config and system keymap.
+     void applyKeyboardConfig();
+@@ -770,6 +772,7 @@ namespace umbriel {
+     wlr_output_layout* m_outputLayout = nullptr;
+     wlr_scene* m_scene = nullptr;
+     wlr_content_type_manager_v1* m_contentTypeManager = nullptr;
++    umbrielfx_background_effect_manager* m_backgroundEffectManager = nullptr;
+     wlr_security_context_manager_v1* m_securityContextManager = nullptr;
+     std::unique_ptr<ColorManager> m_colorManager;
+     std::unique_ptr<SyncobjAcquireBarrier> m_syncobjAcquireBarrier;
+diff --git a/src/server/server_events.cpp b/src/server/server_events.cpp
+index 663f5fb..0da80bd 100644
+--- a/src/server/server_events.cpp
++++ b/src/server/server_events.cpp
+@@ -801,11 +801,7 @@ namespace umbriel {
+     }
+ 
+     if (effects.sceneBlur) {
+-      const Config::Appearance::Blur& blur = config().appearance.blur;
+-      wlr_scene_set_blur_data(
+-          m_scene, blur.passes, blur.radius, static_cast<float>(blur.noise), static_cast<float>(blur.brightness),
+-          static_cast<float>(blur.contrast), static_cast<float>(blur.saturation)
+-      );
++      configureBlur();
+       for (const auto& output : m_outputs) {
+         output->markDirty(Dirty::LayerArrange);
+       }
+diff --git a/tests/harness/checks/protocol/security_context.sh b/tests/harness/checks/protocol/security_context.sh
+index b1d616f..0dd92a3 100644
+--- a/tests/harness/checks/protocol/security_context.sh
++++ b/tests/harness/checks/protocol/security_context.sh
+@@ -21,6 +21,7 @@ readonly -a NORMAL_GLOBALS=(
+   wp_viewporter
+   wp_fractional_scale_manager_v1
+   wp_alpha_modifier_v1
++  ext_background_effect_manager_v1
+   wp_presentation
+   wp_tearing_control_manager_v1
+   wp_content_type_manager_v1
+diff --git a/umbrielfx/include/umbrielfx/types/background_effect_v1.h b/umbrielfx/include/umbrielfx/types/background_effect_v1.h
+new file mode 100644
+index 0000000..bd1d491
+--- /dev/null
++++ b/umbrielfx/include/umbrielfx/types/background_effect_v1.h
+@@ -0,0 +1,31 @@
++#ifndef UMBRIELFX_TYPES_BACKGROUND_EFFECT_V1_H
++#define UMBRIELFX_TYPES_BACKGROUND_EFFECT_V1_H
++
++#include <pixman.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct wl_display;
++struct wlr_surface;
++struct umbrielfx_background_effect_manager;
++
++/* Create the v1 global, owned by the display. Returns NULL on failure. */
++struct umbrielfx_background_effect_manager*
++umbrielfx_background_effect_manager_create(struct wl_display* display, bool enabled);
++
++/* Advertise the new capabilities to every binding. Returns true on change. */
++bool umbrielfx_background_effect_manager_set_enabled(struct umbrielfx_background_effect_manager* manager, bool enabled);
++
++/* Borrowed, unclipped, surface-local current region; NULL if disabled or empty.
++ * On success revision identifies the applied state for this surface. */
++const pixman_region32_t* umbrielfx_surface_background_blur_region(struct wlr_surface* surface, uint64_t* revision);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/umbrielfx/include/umbrielfx/types/wlr_scene.h b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+index 91714d4..9fb784e 100644
+--- a/umbrielfx/include/umbrielfx/types/wlr_scene.h
++++ b/umbrielfx/include/umbrielfx/types/wlr_scene.h
+@@ -170,6 +170,7 @@ struct wlr_scene {
+     float background_color[4];
+     size_t capture_protected_nodes;
+     bool capture_policy_failed;
++    bool client_background_blur;
+   } WLR_PRIVATE;
+ };
+ 
+@@ -596,6 +597,10 @@ void wlr_scene_set_gamma_control_manager_v1(
+  */
+ void wlr_scene_set_color_manager_v1(struct wlr_scene* scene, struct wlr_color_manager_v1* manager);
+ 
++/** Enable committed client blur regions in this scene, including already mapped surfaces.
++ * Off by default: isolated toplevel captures must not composite a backdrop. */
++void umbrielfx_scene_set_background_blur_enabled(struct wlr_scene* scene, bool enabled);
++
+ /**
+  * Add a node displaying nothing but its children.
+  */
+diff --git a/umbrielfx/internal/types/wlr_scene.h b/umbrielfx/internal/types/wlr_scene.h
+index 9a480ab..8a4ced8 100644
+--- a/umbrielfx/internal/types/wlr_scene.h
++++ b/umbrielfx/internal/types/wlr_scene.h
+@@ -13,6 +13,8 @@ void scene_surface_set_scale(struct wlr_scene_surface* surface, double scale);
+ 
+ void scene_node_update_surface_opacity(struct wlr_scene_node* node);
+ 
++void scene_subsurface_tree_update_blur_shape(struct wlr_scene_buffer* buffer, bool clip_changed);
++
+ void scene_subsurface_tree_set_point_accepts_input(
+     struct wlr_scene_tree* tree, wlr_scene_buffer_point_accepts_input_func_t point_accepts_input
+ );
+diff --git a/umbrielfx/meson.build b/umbrielfx/meson.build
+index 2c1a336..e04ef87 100644
+--- a/umbrielfx/meson.build
++++ b/umbrielfx/meson.build
+@@ -38,6 +38,7 @@ umbrielfx_sources = files(
+   'render/fx_renderer/shaders.c',
+   'render/fx_renderer/tracy.c',
+   'render/fx_renderer/util.c',
++  'types/background_effect_v1.c',
+   'types/fx/blur_data.c',
+   'types/fx/clipped_region.c',
+   'types/linux_drm_syncobj.c',
+@@ -85,6 +86,16 @@ endif
+ # wlroots' layer-shell header pulls in the generated server protocol header.
+ umbrielfx_sources += layer_shell_protocol_h
+ 
++background_effect_xml = wayland_protocols_dep.get_variable(pkgconfig: 'pkgdatadir') / 'staging/ext-background-effect/ext-background-effect-v1.xml'
++foreach spec : [['server-header', 'ext-background-effect-v1-server-protocol.h'], ['private-code', 'ext-background-effect-v1-protocol.c']]
++  umbrielfx_sources += custom_target(
++    spec[1],
++    input: background_effect_xml,
++    output: spec[1],
++    command: [wayland_scanner, spec[0], '@INPUT@', '@OUTPUT@'],
++  )
++endforeach
++
+ umbrielfx_little_endian = target_machine.endian() == 'little'
+ 
+ umbrielfx_c_args = [
+diff --git a/umbrielfx/types/background_effect_v1.c b/umbrielfx/types/background_effect_v1.c
+new file mode 100644
+index 0000000..25f2546
+--- /dev/null
++++ b/umbrielfx/types/background_effect_v1.c
+@@ -0,0 +1,237 @@
++#include "ext-background-effect-v1-server-protocol.h"
++
++#include <stdlib.h>
++#include <umbrielfx/types/background_effect_v1.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/util/addon.h>
++
++struct umbrielfx_background_effect_manager {
++  struct wl_global* global;
++  struct wl_listener display_destroy;
++  struct wl_list bindings, surfaces;
++  bool enabled;
++};
++
++struct blur_state {
++  pixman_region32_t region;
++  bool changed;
++  uint64_t revision;
++};
++
++struct effect_surface {
++  struct wlr_addon addon;
++  struct wlr_surface_synced synced;
++  struct blur_state pending, current;
++  struct wl_resource* resource;
++  struct umbrielfx_background_effect_manager* manager;
++  struct wl_list link;
++};
++
++static void state_init(void* data) {
++  struct blur_state* state = data;
++  pixman_region32_init(&state->region);
++}
++
++static void state_finish(void* data) {
++  struct blur_state* state = data;
++  pixman_region32_fini(&state->region);
++}
++
++/* An unchanged commit must preserve its destination, including when cached
++ * commits are replayed. Transfer the region without allocating at commit. */
++static void state_move(void* dst_data, void* src_data) {
++  struct blur_state *dst = dst_data, *src = src_data;
++  if (!src->changed) {
++    return;
++  }
++  pixman_region32_t old = dst->region;
++  dst->region = src->region;
++  src->region = old;
++  pixman_region32_clear(&src->region);
++  dst->changed = true;
++  dst->revision++;
++  src->changed = false;
++}
++
++static const struct wlr_surface_synced_impl synced_impl = {
++    .state_size = sizeof(struct blur_state),
++    .init_state = state_init,
++    .finish_state = state_finish,
++    .move_state = state_move,
++};
++
++static void addon_destroy(struct wlr_addon* addon) {
++  struct effect_surface* effect = wl_container_of(addon, effect, addon);
++  if (effect->resource) {
++    wl_resource_set_user_data(effect->resource, NULL);
++  }
++  wlr_surface_synced_finish(&effect->synced);
++  wlr_addon_finish(addon);
++  wl_list_remove(&effect->link);
++  free(effect);
++}
++
++static const struct wlr_addon_interface addon_impl = {
++    .name = "ext_background_effect_surface_v1",
++    .destroy = addon_destroy,
++};
++
++static struct effect_surface* surface_effect(struct wlr_surface* surface) {
++  struct wlr_addon* addon = wlr_addon_find(&surface->addons, NULL, &addon_impl);
++  struct effect_surface* effect;
++  return addon ? wl_container_of(addon, effect, addon) : NULL;
++}
++
++const pixman_region32_t* umbrielfx_surface_background_blur_region(struct wlr_surface* surface, uint64_t* revision) {
++  struct effect_surface* effect = surface_effect(surface);
++  if (!effect || !effect->manager->enabled || !pixman_region32_not_empty(&effect->current.region)) {
++    return NULL;
++  }
++  *revision = effect->current.revision;
++  return &effect->current.region;
++}
++
++static void handle_destroy(struct wl_client* client, struct wl_resource* resource) { wl_resource_destroy(resource); }
++
++static void handle_set_region(struct wl_client* client, struct wl_resource* resource, struct wl_resource* region) {
++  struct effect_surface* effect = wl_resource_get_user_data(resource);
++  if (!effect) {
++    wl_resource_post_error(
++        resource, EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_SURFACE_DESTROYED,
++        "The associated wl_surface has been destroyed"
++    );
++    return;
++  }
++  if (!region) {
++    pixman_region32_clear(&effect->pending.region);
++  } else if (!pixman_region32_copy(&effect->pending.region, wlr_region_from_resource(region))) {
++    wl_resource_post_no_memory(resource);
++    return;
++  }
++  effect->pending.changed = true;
++}
++
++static const struct ext_background_effect_surface_v1_interface surface_impl = {
++    .destroy = handle_destroy,
++    .set_blur_region = handle_set_region,
++};
++
++static void effect_resource_destroy(struct wl_resource* resource) {
++  struct effect_surface* effect = wl_resource_get_user_data(resource);
++  if (effect) {
++    /* Release uniqueness now, but leave current and cached commits alone. */
++    effect->resource = NULL;
++    pixman_region32_clear(&effect->pending.region);
++    effect->pending.changed = true;
++  }
++}
++
++static void handle_get_effect(
++    struct wl_client* client, struct wl_resource* binding, uint32_t id, struct wl_resource* surface_resource
++) {
++  struct umbrielfx_background_effect_manager* manager = wl_resource_get_user_data(binding);
++  struct wlr_surface* surface = wlr_surface_from_resource(surface_resource);
++  struct effect_surface* effect = surface_effect(surface);
++  if (effect && effect->resource) {
++    wl_resource_post_error(
++        binding, EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_BACKGROUND_EFFECT_EXISTS,
++        "The wl_surface already has a background effect object"
++    );
++    return;
++  }
++  struct wl_resource* resource =
++      wl_resource_create(client, &ext_background_effect_surface_v1_interface, wl_resource_get_version(binding), id);
++  if (!resource) {
++    wl_resource_post_no_memory(binding);
++    return;
++  }
++  if (!effect) {
++    effect = calloc(1, sizeof(*effect));
++    /* wlroots 0.20 consults synced.impl on early init failure. */
++    if (effect) {
++      effect->synced.impl = &synced_impl;
++    }
++    if (!effect
++        || !wlr_surface_synced_init(&effect->synced, surface, &synced_impl, &effect->pending, &effect->current)) {
++      free(effect);
++      wl_resource_destroy(resource);
++      wl_resource_post_no_memory(binding);
++      return;
++    }
++    wlr_addon_init(&effect->addon, &surface->addons, NULL, &addon_impl);
++  } else {
++    wl_list_remove(&effect->link);
++  }
++  effect->manager = manager;
++  wl_list_insert(&manager->surfaces, &effect->link);
++  effect->resource = resource;
++  wl_resource_set_implementation(resource, &surface_impl, effect, effect_resource_destroy);
++}
++
++static const struct ext_background_effect_manager_v1_interface manager_impl = {
++    .destroy = handle_destroy,
++    .get_background_effect = handle_get_effect,
++};
++
++static void binding_destroy(struct wl_resource* resource) { wl_list_remove(wl_resource_get_link(resource)); }
++
++static void send_capabilities(struct wl_resource* resource, bool enabled) {
++  ext_background_effect_manager_v1_send_capabilities(
++      resource, enabled ? EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR : 0
++  );
++}
++
++static void manager_bind(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
++  struct umbrielfx_background_effect_manager* manager = data;
++  struct wl_resource* resource = wl_resource_create(client, &ext_background_effect_manager_v1_interface, version, id);
++  if (!resource) {
++    wl_client_post_no_memory(client);
++    return;
++  }
++  wl_resource_set_implementation(resource, &manager_impl, manager, binding_destroy);
++  wl_list_insert(&manager->bindings, wl_resource_get_link(resource));
++  send_capabilities(resource, manager->enabled);
++}
++
++bool umbrielfx_background_effect_manager_set_enabled(
++    struct umbrielfx_background_effect_manager* manager, bool enabled
++) {
++  if (enabled == manager->enabled) {
++    return false;
++  }
++  manager->enabled = enabled;
++  struct wl_resource* resource;
++  wl_resource_for_each(resource, &manager->bindings) { send_capabilities(resource, enabled); }
++  return true;
++}
++
++static void handle_display_destroy(struct wl_listener* listener, void* data) {
++  struct umbrielfx_background_effect_manager* manager = wl_container_of(listener, manager, display_destroy);
++  struct wl_resource *resource, *tmp;
++  wl_resource_for_each_safe(resource, tmp, &manager->bindings) { wl_resource_destroy(resource); }
++  struct effect_surface *effect, *next;
++  wl_list_for_each_safe(effect, next, &manager->surfaces, link) { addon_destroy(&effect->addon); }
++  wl_list_remove(&listener->link);
++  wl_global_destroy(manager->global);
++  free(manager);
++}
++
++struct umbrielfx_background_effect_manager*
++umbrielfx_background_effect_manager_create(struct wl_display* display, bool enabled) {
++  struct umbrielfx_background_effect_manager* manager = calloc(1, sizeof(*manager));
++  if (!manager) {
++    return NULL;
++  }
++  manager->enabled = enabled;
++  wl_list_init(&manager->bindings);
++  wl_list_init(&manager->surfaces);
++  manager->global = wl_global_create(display, &ext_background_effect_manager_v1_interface, 1, manager, manager_bind);
++  if (!manager->global) {
++    free(manager);
++    return NULL;
++  }
++  manager->display_destroy.notify = handle_display_destroy;
++  wl_display_add_destroy_listener(display, &manager->display_destroy);
++  return manager;
++}
+diff --git a/umbrielfx/types/scene/subsurface_tree.c b/umbrielfx/types/scene/subsurface_tree.c
+index 647c9bc..fdc836c 100644
+--- a/umbrielfx/types/scene/subsurface_tree.c
++++ b/umbrielfx/types/scene/subsurface_tree.c
+@@ -1,4 +1,5 @@
+ #include "types/wlr_scene.h"
++#include "umbrielfx/types/background_effect_v1.h"
+ #include "umbrielfx/types/wlr_scene.h"
+ 
+ #include <assert.h>
+@@ -7,6 +8,7 @@
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_subcompositor.h>
+ #include <wlr/util/addon.h>
++#include <wlr/util/region.h>
+ 
+ /**
+  * A tree for a surface and all of its child sub-surfaces.
+@@ -17,6 +19,11 @@ struct wlr_scene_subsurface_tree {
+   struct wlr_scene_tree* tree;
+   struct wlr_surface* surface;
+   struct wlr_scene_surface* scene_surface;
++  // The live backdrop immediately below this surface, above any subsurfaces
++  // stacked below it. The scene tree owns the node, not the protocol object.
++  struct wlr_scene_blur* blur;
++  struct wlr_box blur_source;
++  uint64_t blur_revision;
+ 
+   struct wl_listener surface_destroy;
+   struct wl_listener surface_commit;
+@@ -93,6 +100,86 @@ static void subsurface_tree_set_point_accepts_input(
+   }
+ }
+ 
++static void blur_update_style(struct wlr_scene_blur* blur, struct wlr_scene_buffer* buffer) {
++  struct clipped_region frame = {0};
++  struct fx_corner_radii corners = buffer->corners;
++  if (!wlr_box_empty(&buffer->corner_box)) {
++    frame = (struct clipped_region){.area = buffer->corner_box, .corners = corners, .inside = true};
++    corners = corner_radii_none();
++  }
++  wlr_scene_blur_set_corner_radii(blur, corners);
++  wlr_scene_blur_set_clipped_region(blur, frame);
++  wlr_scene_blur_set_alpha(blur, buffer->opacity);
++}
++
++static void subsurface_tree_update_blur(struct wlr_scene_subsurface_tree* tree, bool shape_changed) {
++  struct wlr_scene_buffer* buffer = tree->scene_surface->buffer;
++  uint64_t revision = 0;
++  const pixman_region32_t* request = NULL;
++  if (buffer->node.enabled && buffer->buffer != NULL && scene_node_get_root(&buffer->node)->client_background_blur) {
++    request = umbrielfx_surface_background_blur_region(tree->surface, &revision);
++  }
++  if (request == NULL) {
++    if (tree->blur != NULL) {
++      wlr_scene_node_destroy(&tree->blur->node);
++      tree->blur = NULL;
++    }
++    return;
++  }
++
++  // Match surface_reconfigure's crop and destination; the request is already
++  // in post-viewport, surface-local space (not transformed buffer pixels).
++  struct wlr_box src = {.width = tree->surface->current.width, .height = tree->surface->current.height};
++  const struct wlr_box* clip = &tree->scene_surface->clip;
++  if (!wlr_box_empty(clip)) {
++    struct wlr_box crop = {
++        .x = (int)round(clip->x * tree->scale), .y = (int)round(clip->y * tree->scale),
++        .width = (int)round(clip->width * tree->scale), .height = (int)round(clip->height * tree->scale),
++    };
++    wlr_box_intersection(&src, &src, &crop);
++  }
++  int width = buffer->dst_width, height = buffer->dst_height;
++  if (tree->blur == NULL) {
++    tree->blur = wlr_scene_blur_create(tree->tree, 0, 0);
++    if (tree->blur == NULL) {
++      return;
++    }
++    wlr_scene_node_place_below(&tree->blur->node, &buffer->node);
++    blur_update_style(tree->blur, buffer);
++    shape_changed = true;
++  }
++  struct wlr_scene_blur* blur = tree->blur;
++  wlr_scene_node_set_position(&blur->node, buffer->node.x, buffer->node.y);
++  if (!shape_changed && blur->node.enabled && tree->blur_revision == revision && wlr_box_equal(&tree->blur_source, &src)
++      && blur->width == width && blur->height == height) {
++    return; // Ordinary buffer/frame commits do not copy the region or invalidate the blur.
++  }
++  pixman_region32_t region;
++  pixman_region32_init(&region);
++  if (!wlr_box_empty(&src)) {
++    pixman_region32_intersect_rect(&region, request, src.x, src.y, src.width, src.height);
++    pixman_region32_translate(&region, -src.x, -src.y);
++    if (width != src.width || height != src.height) {
++      pixman_region32_t scaled;
++      pixman_region32_init(&scaled);
++      wlr_region_scale_xy(&scaled, &region, (float)width / src.width, (float)height / src.height);
++      pixman_region32_fini(&region);
++      region = scaled;
++    }
++  }
++  const pixman_region32_t* shape = wlr_scene_node_get_clip_region(&buffer->node);
++  if (shape != NULL) {
++    pixman_region32_intersect(&region, &region, shape);
++  }
++  // Fail closed: no full-surface blur if retaining the shaped clip fails.
++  bool ok = wlr_scene_node_set_clip_region(&blur->node, &region);
++  pixman_region32_fini(&region);
++  wlr_scene_blur_set_size(blur, width, height);
++  wlr_scene_node_set_enabled(&blur->node, ok);
++  tree->blur_revision = revision;
++  tree->blur_source = src;
++}
++
+ static bool subsurface_tree_reconfigure_clip(struct wlr_scene_subsurface_tree* subsurface_tree) {
+   if (subsurface_tree->parent) {
+     subsurface_tree->clip = (struct wlr_box){
+@@ -108,6 +195,7 @@ static bool subsurface_tree_reconfigure_clip(struct wlr_scene_subsurface_tree* s
+     wlr_scene_node_set_enabled(&subsurface_tree->scene_surface->buffer->node, true);
+     wlr_scene_node_set_position(&subsurface_tree->scene_surface->buffer->node, 0, 0);
+ 
++    subsurface_tree_update_blur(subsurface_tree, false);
+     return false;
+   } else {
+     struct wlr_box clip = subsurface_tree->clip;
+@@ -124,6 +212,7 @@ static bool subsurface_tree_reconfigure_clip(struct wlr_scene_subsurface_tree* s
+       scene_surface_set_clip(subsurface_tree->scene_surface, &clip);
+     }
+ 
++    subsurface_tree_update_blur(subsurface_tree, false);
+     return true;
+   }
+ }
+@@ -153,6 +242,10 @@ static void subsurface_tree_reconfigure(struct wlr_scene_subsurface_tree* subsur
+   }
+ 
+   if (prev != NULL) {
++    if (subsurface_tree->blur != NULL) {
++      wlr_scene_node_place_above(&subsurface_tree->blur->node, prev);
++      prev = &subsurface_tree->blur->node;
++    }
+     wlr_scene_node_place_above(&subsurface_tree->scene_surface->buffer->node, prev);
+   }
+   prev = &subsurface_tree->scene_surface->buffer->node;
+@@ -348,6 +441,38 @@ static struct wlr_scene_subsurface_tree* get_subsurface_tree_from_node(struct wl
+   return tree;
+ }
+ 
++void scene_subsurface_tree_update_blur_shape(struct wlr_scene_buffer* buffer, bool clip_changed) {
++  struct wlr_scene_subsurface_tree* tree = get_subsurface_tree_from_node(&buffer->node.parent->node);
++  if (tree == NULL || tree->blur == NULL || tree->scene_surface->buffer != buffer) {
++    return;
++  }
++  if (clip_changed) {
++    subsurface_tree_update_blur(tree, true);
++  } else {
++    blur_update_style(tree->blur, buffer);
++  }
++}
++
++static void refresh_client_blur(struct wlr_scene_tree* tree) {
++  struct wlr_scene_subsurface_tree* surface = get_subsurface_tree_from_node(&tree->node);
++  if (surface != NULL) {
++    subsurface_tree_update_blur(surface, false);
++  }
++  struct wlr_scene_node* child;
++  wl_list_for_each(child, &tree->children, link) {
++    if (child->type == WLR_SCENE_NODE_TREE) {
++      refresh_client_blur(wlr_scene_tree_from_node(child));
++    }
++  }
++}
++
++void umbrielfx_scene_set_background_blur_enabled(struct wlr_scene* scene, bool enabled) {
++  if (enabled != scene->client_background_blur) {
++    scene->client_background_blur = enabled;
++    refresh_client_blur(&scene->tree); // Include disabled workspaces; no new client commit is required.
++  }
++}
++
+ void scene_subsurface_tree_set_point_accepts_input(
+     struct wlr_scene_tree* tree, wlr_scene_buffer_point_accepts_input_func_t point_accepts_input
+ ) {
+diff --git a/umbrielfx/types/scene/wlr_scene.c b/umbrielfx/types/scene/wlr_scene.c
+index 9c14534..b9b3cb4 100644
+--- a/umbrielfx/types/scene/wlr_scene.c
++++ b/umbrielfx/types/scene/wlr_scene.c
+@@ -2066,6 +2066,9 @@ bool wlr_scene_node_set_clip_region(struct wlr_scene_node* node, const pixman_re
+     pixman_region32_fini(&clip->region);
+     clip->region = copy;
+   }
++  if (node->type == WLR_SCENE_NODE_BUFFER) {
++    scene_subsurface_tree_update_blur_shape(wlr_scene_buffer_from_node(node), true);
++  }
+   scene_node_update(node, NULL);
+   return true;
+ }
+@@ -2871,6 +2874,7 @@ void wlr_scene_buffer_set_opacity(struct wlr_scene_buffer* scene_buffer, float o
+ 
+   assert(opacity >= 0 && opacity <= 1);
+   scene_buffer->opacity = opacity;
++  scene_subsurface_tree_update_blur_shape(scene_buffer, false);
+   scene_node_update(&scene_buffer->node, NULL);
+ }
+ 
+@@ -3009,6 +3013,7 @@ void wlr_scene_buffer_set_corner_radii(struct wlr_scene_buffer* scene_buffer, st
+   }
+ 
+   scene_buffer->corners = corner_radii;
++  scene_subsurface_tree_update_blur_shape(scene_buffer, false);
+   scene_node_update(&scene_buffer->node, NULL);
+ }
+ 
+@@ -3019,6 +3024,7 @@ void wlr_scene_buffer_set_corner_box(struct wlr_scene_buffer* scene_buffer, cons
+   }
+ 
+   scene_buffer->corner_box = next;
++  scene_subsurface_tree_update_blur_shape(scene_buffer, false);
+   scene_node_update(&scene_buffer->node, NULL);
+ }
+ 

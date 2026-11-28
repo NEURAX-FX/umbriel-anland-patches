@@ -16,6 +16,8 @@ The script fetches the pinned sources, builds `libdisplay_producer` and Umbriel 
 
 Copy `work/dist/` to the target. For a private hardware smoke test, run `./smoke.sh "$PWD"` from that directory. It needs a working EGL/GBM render node and `/dev/dma_heap/system`. One private compositor and fullscreen Wayland client survive three successive consumers on a private daemon socket. The test checks the original `wl_output` and active workspace, held-key release on disconnect, changed pixels on the first same-size resume, and all three padded DMA-BUFs at the new geometry. It does **not** measure Android panel scanout or latency.
 
+Run `./background-effect.sh "$PWD"` to test the [Wayland background-effect protocol](https://wayland.app/protocols/ext-background-effect-v1). It compares real output slots to a checkerboard behind a transparent synchronized subsurface, including two separate blur regions, a hole, and pixels outside the surface. It also toggles blur by reloading only the private compositor's config.
+
 For an actual session, have the Anland daemon and Android consumer running, and stop any producer already using that daemon. Connecting a second producer can evict the first. Use a valid private `XDG_RUNTIME_DIR` and the graphics environment normally used by the container. From the bundle directory:
 
 ```sh
@@ -55,9 +57,12 @@ To stop, first `systemctl --user disable --now umbriel-anland.path` if enabled, 
 
 - One SDR output, `ANLAND-1`. No fake monitor before the first writable slot. Once established, the output, workspace and seat survive a consumer disconnect. The backend stops sending frames, releases held input and drops the old pool and unconfirmed presentation feedback. Reconnection imports a fresh pool, repaints the current scene and applies mode changes to the existing output.
 - Umbrielfx composites the scene and software cursor. New content is blitted on the GPU into the selected slot; unchanged slots can be returned without a copy. Render completion uses a native fence, or synchronous completion when fence export is unavailable. No X11/headless capture proxy or producer CPU readback.
+- Wayland clients can request live background blur with `ext_background_effect_manager_v1` v1 without a window or layer rule. `[appearance.blur]` controls the effect: `enabled = false`, `passes = 0` or `radius = 0` removes the blur capability and stops rendering existing requests. Re-enabling restores committed regions without another client commit.
 - Keyboard (evdev), absolute pointer, buttons, axis and touch feed the normal wlroots input path. This patch does not bridge clipboard, Android IME, relative pointer capture, tablet, audio or camera.
 - Implements the **legacy v5 ready-eventfd transport**, not the optional Vulkan bidirectional slot-fence protocol. A consumer offering only the latter needs a legacy-compatible mode. Readiness and render completion are not physical presentation. A timestamped consumer report, when available, is associated with its submit serial; consumers without reports cannot confirm a displayed lock frame. No HDR, direct scanout, tearing or DPMS support is advertised by this backend.
 
 ## Verified on MT6989
 
 The series applies to Umbriel `aee3ca28f0f3`. The compositor and both probe clients were cross-compiled on x86-64 for AArch64 with Fedora 45 and wlroots 0.20.2. On MT6989, `tests/smoke.sh` exited 0 on a private socket: the same fullscreen client and `wl_output` survived two disconnects, workspace `ANLAND-1:2` remained active, and three fresh pools displayed the expected pixels at 472×320@60, 472×320@120 and 320×472@90. The held C key was released on detach, and the first same-size resumed frame contained the client's new image. This run did not restart the production desktop or test final Android panel presentation.
+
+`tests/background-effect.sh` exited 0 on the same device with Umbriel `55f9c7b09ebf`. All three output slots kept the checkerboard sharp outside the two requested regions and inside their hole; the regions themselves smoothed only after the synchronized child commit reached the parent. Reloading blur off and on changed both the advertised capability and the sampled pixels without another client commit. The probe also checked copied region state, deferred removal, and the two protocol errors on separate connections.
