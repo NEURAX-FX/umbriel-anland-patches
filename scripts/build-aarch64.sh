@@ -144,5 +144,6 @@ flags=(--sysroot="$sysroot" -O2 -Wall -Wextra "-L$gccdir")
 install -m755 "$work/anland-build/display_daemon" "$root/tests/smoke.sh" "$root/tests/background-effect.sh" "$out/"
 install -m755 "$work/anland-build/libdisplay_consumer.so" "$out/lib/"
 install -m755 "$build/tests/seat-log-client" "$buildsrc/tests/harness/anland_touch.py" "$out/"
+install -m755 "$root/tests/clipboard.py" "$out/"
 build_soft_keyboard
 printf 'ARM64 runtime: %s (private producer library: %s/lib)\n' "$out/umbriel" "$out"

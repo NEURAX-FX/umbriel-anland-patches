@@ -1,0 +1,675 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Umbriel downstream <downstream@localhost>
+Date: Mon, 30 Nov 2026 20:14:15 +0800
+Subject: [PATCH] anland: bridge the Android and Wayland text clipboard
+
+Android already sent its clipboard and accepted one back over the Anland
+v5 data channel, but the backend read and discarded those bytes and
+never exported the seat selection.
+
+Own the regular seat selection with text received from Android and send
+Wayland-owned plain text back while a consumer is attached. An Android-
+owned selection is not echoed. Both transfers are asynchronous and bounded:
+each has a deadline rather than an unbounded wait, an empty or invalid
+transfer changes nothing, and a disconnect cancels the export.
+
+Require the queued output API from the display-producer SDK.
+---
+
+diff --git a/meson.build b/meson.build
+index 9689dcea7597ca67541f8b280f002d6fdec30955..0a85bcc8c10b95326f861cd32d1f284bc909936f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -945,7 +945,17 @@ if anland_dep.found()
+   )
+     error('Anland requires the display-producer SDK with GPU staging support (see sources.env)')
+   endif
+-  core_sources += files('src/server/anland_backend.c', 'src/server/anland_input.c', 'src/input/anland_text_keys.cpp')
++  if not meson.get_compiler('c').has_function(
++    'queue_clipboard', prefix: '#include <display_producer.h>', dependencies: anland_dep,
++  )
++    error('Anland requires the display-producer SDK with queued clipboard support (see sources.env)')
++  endif
++  core_sources += files(
++    'src/server/anland_backend.c',
++    'src/server/anland_clipboard.c',
++    'src/server/anland_input.c',
++    'src/input/anland_text_keys.cpp',
++  )
+   umbriel_core_deps += [anland_dep, dependency('glib-2.0')]
+ endif
+ if lcms2_dep.found()
+diff --git a/src/input/seat.cpp b/src/input/seat.cpp
+index 690832b769d256baef5a2fd59f32b01eed641f0f..f632bdd454f85c4310276efcce6ba3c84cf72b1a 100644
+--- a/src/input/seat.cpp
++++ b/src/input/seat.cpp
+@@ -1,4 +1,8 @@
+ #include "input/seat.h"
++#include "umbriel_anland_config.h"
++#if UMBRIEL_HAS_ANLAND
++#include "server/anland_backend.h"
++#endif
+ 
+ #include "config/config.h"
+ #include "input/cursor.h"
+@@ -48,9 +52,15 @@ namespace umbriel {
+     m_startDrag.notify = onStartDrag;
+     wl_signal_add(&m_seat->events.start_drag, &m_startDrag);
+     m_toplevelDrags = std::make_unique<ToplevelDragManager>(server);
++#if UMBRIEL_HAS_ANLAND
++    umbriel_anland_set_clipboard_seat(m_server->backend(), m_seat);
++#endif
+   }
+ 
+   Seat::~Seat() {
++#if UMBRIEL_HAS_ANLAND
++    umbriel_anland_set_clipboard_seat(m_server->backend(), nullptr);
++#endif
+     m_toplevelDrags.reset();
+     for (auto* listener : {&m_dragFocus, &m_dragDrop, &m_dragModifierClientDestroy}) {
+       if (listener->link.next != nullptr) {
+diff --git a/src/server/anland_backend.c b/src/server/anland_backend.c
+index 1d9fe434d5f41ae80b5f2b9a1eafe8c1b7acbd31..a58ade3dc00e4c1c776d221908bc96819c4502fb 100644
+--- a/src/server/anland_backend.c
++++ b/src/server/anland_backend.c
+@@ -2,6 +2,7 @@
+  * event arrives. A commit before that event must not touch the slot. */
+ #define _POSIX_C_SOURCE 200809L
+ #include "anland_backend.h"
++#include "anland_clipboard.h"
+ #include "anland_input.h"
+ 
+ #include <drm_fourcc.h>
+@@ -44,6 +45,7 @@ struct backend {
+     struct wl_event_source *timer, *ready_source, *data_source;
+     struct umbriel_anland_input *input;
+     struct umbriel_anland_text_sink text_sink;
++    struct umbriel_anland_clipboard *clipboard;
+     bool text_pending;
+     display_ctx *ctx;
+     char socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
+@@ -275,6 +277,7 @@ static int ready(int fd, uint32_t mask, void *data) {
+         if (b->input)
+             b->data_source = wl_event_loop_add_fd(b->loop, get_data_fd(b->ctx), WL_EVENT_READABLE, input_ready, b);
+         if (!b->data_source) { retire(b); return 0; }
++        if (b->clipboard) umbriel_anland_clipboard_set_connected(b->clipboard, true);
+         wlr_log(WLR_INFO, "Anland: consumer attached (%ux%u, %s)", b->width, b->height,
+             b->gpu_staging ? "GPU staging" : "legacy");
+     }
+@@ -311,11 +314,18 @@ static int input_ready(int fd, uint32_t mask, void *data) {
+     (void)fd;
+     struct backend *b = data;
+     int rc = b->input ? umbriel_anland_input_dispatch(b->input, b->ctx, b->width, b->height,
+-        &b->text_sink, presentation, b) : 0;
++        &b->text_sink, b->clipboard, presentation, b) : 0;
+     if (rc < 0) { retire(b); return 0; }
+     b->text_pending = rc > 0;
+     if (b->text_pending) wl_event_source_timer_update(b->timer, 1);
+     if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) { retire(b); return 0; }
++    if (mask & WL_EVENT_WRITABLE) {
++        rc = flush_queued_output(b->ctx);
++        if (rc < 0 || (!rc && wl_event_source_fd_update(b->data_source, WL_EVENT_READABLE) < 0)) {
++            retire(b);
++            return 0;
++        }
++    }
+     uint32_t w, h, fmt, hz;
+     get_screen_info(b->ctx, &w, &h, &fmt, &hz);
+     if (hz > 0 && hz <= INT_MAX) b->refresh = hz;
+@@ -324,6 +334,7 @@ static int input_ready(int fd, uint32_t mask, void *data) {
+ 
+ static void end_session(struct backend *b) {
+     remove_source(&b->data_source);
++    if (b->clipboard) umbriel_anland_clipboard_set_connected(b->clipboard, false);
+     remove_source(&b->ready_source);
+     b->target = -1;
+     if (b->announced) b->output.frame_pending = true; /* only a real slot can wake it */
+@@ -398,6 +409,7 @@ static void destroy(struct wlr_backend *base) {
+     wl_list_remove(&b->loop_destroy.link);
+     remove_source(&b->timer);
+     end_session(b);
++    if (b->clipboard) umbriel_anland_clipboard_destroy(b->clipboard);
+     umbriel_anland_input_destroy(b->input);
+     if (b->announced) wlr_output_destroy(&b->output);
+     wlr_backend_finish(base);
+@@ -425,6 +437,26 @@ void umbriel_anland_set_text_sink(struct wlr_backend *base, struct umbriel_anlan
+     b->text_sink = sink;
+ }
+ 
++static void queue_seat_clipboard(void *data, const char *text, size_t size) {
++    struct backend *b = data;
++    if (!b->data_source || b->retiring) return;
++    if (queue_clipboard(b->ctx, text, size) < 0) {
++        wlr_log_errno(WLR_DEBUG, "Anland: could not queue clipboard text");
++        return;
++    }
++    if (wl_event_source_fd_update(b->data_source, WL_EVENT_READABLE | WL_EVENT_WRITABLE) < 0) retire(b);
++}
++
++void umbriel_anland_set_clipboard_seat(struct wlr_backend *base, struct wlr_seat *seat) {
++    if (!umbriel_anland_is_backend(base)) return;
++    struct backend *b = wl_container_of(base, b, base);
++    if (b->clipboard) umbriel_anland_clipboard_destroy(b->clipboard);
++    b->clipboard = NULL;
++    if (!seat) return;
++    b->clipboard = umbriel_anland_clipboard_create(b->loop, seat, queue_seat_clipboard, b);
++    if (!b->clipboard) wlr_log(WLR_ERROR, "Anland: could not initialize seat clipboard");
++}
++
+ void umbriel_anland_set_renderer(struct wlr_backend *base, struct wlr_renderer *renderer) {
+     struct backend *b = wl_container_of(base, b, base);
+     b->allow_staging = fx_renderer_supports_staging(renderer);
+diff --git a/src/server/anland_backend.h b/src/server/anland_backend.h
+index 74d1eaefff1839fc3a1be57612366a3d077c089f..c2db8e703f38d4ef194e9f9638cfadf1d267ee3c 100644
+--- a/src/server/anland_backend.h
++++ b/src/server/anland_backend.h
+@@ -10,6 +10,7 @@ struct wl_event_loop;
+ struct wlr_backend;
+ struct wlr_output;
+ struct wlr_renderer;
++struct wlr_seat;
+ struct wlr_scene_output;
+ struct wlr_output_state;
+ struct wlr_scene_output_state_options;
+@@ -25,6 +26,8 @@ struct umbriel_anland_text_sink {
+     size_t (*commit)(void *data, char *text, size_t size);
+ };
+ void umbriel_anland_set_text_sink(struct wlr_backend *backend, struct umbriel_anland_text_sink sink);
++/* Attach the regular seat clipboard, or detach it with NULL before seat teardown. */
++void umbriel_anland_set_clipboard_seat(struct wlr_backend *backend, struct wlr_seat *seat);
+ bool umbriel_anland_submit_idle(struct wlr_scene_output *scene);
+ bool umbriel_anland_build_state(struct wlr_scene_output *scene, struct wlr_output_state *state,
+     struct wlr_scene_output_state_options *options);
+diff --git a/src/server/anland_input.c b/src/server/anland_input.c
+index ce839bca24a83ea9a879f4bd330a7378d5b40b7c..0745bbfbc572267adc0c7ec1ad2ee504c699fd9f 100644
+--- a/src/server/anland_input.c
++++ b/src/server/anland_input.c
+@@ -1,6 +1,7 @@
+ #define _POSIX_C_SOURCE 200809L
+ #include "anland_input.h"
+ #include "anland_backend.h"
++#include "anland_clipboard.h"
+ 
+ #include <glib.h>
+ #include <linux/input-event-codes.h>
+@@ -28,6 +29,7 @@ struct umbriel_anland_input {
+     bool partial_header;
+     char short_text[256], *text;
+     uint32_t text_size, text_pos;
++    char *clipboard;
+ };
+ 
+ static uint32_t now_ms(void) {
+@@ -101,6 +103,8 @@ static void clear_text(struct umbriel_anland_input *s) {
+ void umbriel_anland_input_reset(struct umbriel_anland_input *s) {
+     neutralize(s);
+     clear_text(s);
++    free(s->clipboard);
++    s->clipboard = NULL;
+     s->partial_header = false;
+     s->text_focus = 0;
+     s->bytes_left = s->fds_expected = 0;
+@@ -206,6 +210,7 @@ static void handle_input(struct umbriel_anland_input *s, const struct InputEvent
+ 
+ int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *ctx,
+         uint32_t width, uint32_t height, const struct umbriel_anland_text_sink *sink,
++        struct umbriel_anland_clipboard *clipboard,
+         umbriel_anland_presentation_fn presentation, void *data) {
+     if (!s || !ctx || s->failed) return -1;
+     if (is_fallback(ctx)) goto lost;
+@@ -226,13 +231,18 @@ int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *c
+             char scratch[4096];
+             size_t n = s->bytes_left < sizeof(scratch) ? s->bytes_left : sizeof(scratch);
+             if (s->text) n = s->text_size; /* SDK owns partial reads until complete */
+-            rc = poll_input_event_extend_data(ctx, s->text ? s->text : scratch, n, 0);
++            if (s->clipboard) n = s->bytes_left;
++            char *payload = s->text ? s->text : s->clipboard ? s->clipboard : scratch;
++            rc = poll_input_event_extend_data(ctx, payload, n, 0);
+             if (rc > 0) {
+                 s->bytes_left -= n;
+                 if (s->text) {
+                     s->text[n] = '\0';
+                     /* Positive-length validation also rejects embedded NUL. */
+                     if (!g_utf8_validate(s->text, n, NULL)) clear_text(s);
++                } else if (s->clipboard) {
++                    s->clipboard = NULL;
++                    umbriel_anland_clipboard_receive(clipboard, payload, n);
+                 }
+             }
+         } else if (s->fds_expected) {
+@@ -253,10 +263,14 @@ int umbriel_anland_input_dispatch(struct umbriel_anland_input *s, display_ctx *c
+             if (rc > 0) {
+                 switch (ev.type) {
+                 case INPUT_TYPE_CLIPBOARD:
++                    s->bytes_left = ev.clipboard.size;
++                    if (s->bytes_left > UMBRIEL_ANLAND_CLIPBOARD_MAX_BYTES) goto lost;
++                    if (clipboard && s->bytes_left) s->clipboard = malloc(s->bytes_left);
++                    break;
+                 case INPUT_TYPE_TEXT_INPUT:
+-                    s->bytes_left = ev.type == INPUT_TYPE_CLIPBOARD ? ev.clipboard.size : ev.text_input.size;
++                    s->bytes_left = ev.text_input.size;
+                     if (s->bytes_left > MAX_BYTES) goto lost;
+-                    if (ev.type == INPUT_TYPE_TEXT_INPUT && s->bytes_left && s->text_focus) {
++                    if (s->bytes_left && s->text_focus) {
+                         s->text_size = s->bytes_left;
+                         s->text = s->text_size < sizeof(s->short_text) ? s->short_text : malloc(s->text_size + 1);
+                         if (!s->text) goto lost;
+diff --git a/src/server/anland_input.h b/src/server/anland_input.h
+index 7250295712bb06618326852d6e1be551f06b1d94..6f71fdb8a176c63e36f332ae0e25d08b3c1abe58 100644
+--- a/src/server/anland_input.h
++++ b/src/server/anland_input.h
+@@ -11,6 +11,7 @@ extern "C" {
+ 
+ struct wlr_backend;
+ struct umbriel_anland_input;
++struct umbriel_anland_clipboard;
+ struct umbriel_anland_text_sink;
+ 
+ /* One instance per logical output. Call on the backend's Wayland thread,
+@@ -26,6 +27,7 @@ void umbriel_anland_input_destroy(struct umbriel_anland_input *input);
+ typedef void (*umbriel_anland_presentation_fn)(void *data, uint64_t serial, uint64_t monotonic_ns);
+ int umbriel_anland_input_dispatch(struct umbriel_anland_input *input, display_ctx *ctx,
+     uint32_t width, uint32_t height, const struct umbriel_anland_text_sink *sink,
++    struct umbriel_anland_clipboard *clipboard,
+     umbriel_anland_presentation_fn presentation, void *data);
+ 
+ #ifdef __cplusplus
+diff --git a/src/server/anland_clipboard.c b/src/server/anland_clipboard.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcbdbfb931f4e6e5e03c9ffbc3282b92874adba5
+--- /dev/null
++++ b/src/server/anland_clipboard.c
+@@ -0,0 +1,355 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "anland_clipboard.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <glib.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_data_device.h>
++
++enum { MAX_PASTES = 16, TRANSFER_TIMEOUT_MS = 2000, IO_CHUNK = 8192 };
++static const char *const text_mimes[] = { "text/plain;charset=utf-8", "UTF8_STRING", "text/plain" };
++
++struct clipboard_source {
++    struct wlr_data_source base;
++    struct umbriel_anland_clipboard *bridge;
++    char *text;
++    size_t size;
++    unsigned refs; /* wlroots and each paste already in flight */
++};
++
++struct fd_watch {
++    int fd;
++    struct wl_event_source *ready, *deadline;
++};
++
++struct paste {
++    struct fd_watch watch;
++    struct clipboard_source *source;
++    size_t offset;
++};
++
++struct umbriel_anland_clipboard {
++    struct wl_event_loop *loop;
++    struct wlr_seat *seat;
++    struct wl_listener set_selection, seat_destroy;
++    bool connected;
++    void (*send)(void *data, const char *text, size_t size);
++    void *data;
++
++    struct fd_watch read_watch;
++    char *read_text;
++    size_t read_size, read_capacity;
++    struct paste pastes[MAX_PASTES];
++};
++
++static void stop_watch(struct fd_watch *watch) {
++    if (watch->ready) wl_event_source_remove(watch->ready);
++    if (watch->deadline) wl_event_source_remove(watch->deadline);
++    if (watch->fd >= 0) close(watch->fd);
++    *watch = (struct fd_watch){ .fd = -1 };
++}
++
++/* Takes fd even on failure. Only our end of a client's transfer is made nonblocking. */
++static bool start_watch(struct fd_watch *watch, struct wl_event_loop *loop,
++        int fd, uint32_t mask, wl_event_loop_fd_func_t ready,
++        wl_event_loop_timer_func_t expired, void *data) {
++    watch->fd = fd;
++    int flags = fcntl(fd, F_GETFL);
++    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) goto fail;
++    watch->ready = wl_event_loop_add_fd(loop, fd, mask, ready, data);
++    if (!watch->ready) goto fail;
++    watch->deadline = wl_event_loop_add_timer(loop, expired, data);
++    if (!watch->deadline || wl_event_source_timer_update(watch->deadline, TRANSFER_TIMEOUT_MS) < 0) goto fail;
++    return true;
++fail:
++    stop_watch(watch);
++    return false;
++}
++
++static void source_unref(struct clipboard_source *source) {
++    if (--source->refs == 0) {
++        free(source->text);
++        free(source);
++    }
++}
++
++static void stop_paste(struct paste *paste) {
++    stop_watch(&paste->watch);
++    source_unref(paste->source);
++    paste->source = NULL;
++}
++
++static int paste_expired(void *data) {
++    stop_paste(data);
++    return 0;
++}
++
++/* The recipient may close a pipe at any time. Preserve both the caller's
++ * signal mask and any SIGPIPE that was pending before this write. */
++static ssize_t write_no_sigpipe(int fd, const char *text, size_t size) {
++    sigset_t set, previous, pending;
++    sigemptyset(&set);
++    sigaddset(&set, SIGPIPE);
++    int err = pthread_sigmask(SIG_BLOCK, &set, &previous);
++    if (err != 0) {
++        errno = err;
++        return -1;
++    }
++    ssize_t n = -1;
++    if (sigpending(&pending) == 0) {
++        n = write(fd, text, size);
++        err = errno;
++        if (n < 0 && err == EPIPE && !sigismember(&pending, SIGPIPE)) {
++            const struct timespec zero = {0};
++            while (sigtimedwait(&set, NULL, &zero) < 0 && errno == EINTR) {}
++        }
++    } else {
++        err = errno;
++    }
++    pthread_sigmask(SIG_SETMASK, &previous, NULL);
++    errno = err;
++    return n;
++}
++
++static int paste_ready(int fd, uint32_t mask, void *data) {
++    struct paste *paste = data;
++    if (!(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
++        struct clipboard_source *source = paste->source;
++        ssize_t n = write_no_sigpipe(fd, source->text + paste->offset, source->size - paste->offset);
++        if (n > 0) {
++            paste->offset += (size_t)n;
++            if (paste->offset < source->size) return 0;
++        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
++            return 0;
++        }
++    }
++    stop_paste(paste);
++    return 0;
++}
++
++static size_t mime_rank(const char *mime) {
++    for (size_t i = 0; i < G_N_ELEMENTS(text_mimes); ++i) {
++        if (strcmp(mime, text_mimes[i]) == 0) return i;
++    }
++    return G_N_ELEMENTS(text_mimes);
++}
++
++static void source_send(struct wlr_data_source *base, const char *mime, int32_t fd) {
++    struct clipboard_source *source = wl_container_of(base, source, base);
++    struct umbriel_anland_clipboard *bridge = source->bridge;
++    if (bridge && mime && mime_rank(mime) < G_N_ELEMENTS(text_mimes)) {
++        for (size_t i = 0; i < MAX_PASTES; ++i) {
++            struct paste *paste = &bridge->pastes[i];
++            if (paste->source) continue;
++            if (start_watch(&paste->watch, bridge->loop, fd, WL_EVENT_WRITABLE, paste_ready, paste_expired, paste)) {
++                paste->offset = 0;
++                paste->source = source;
++                ++source->refs;
++            }
++            return;
++        }
++    }
++    close(fd);
++}
++
++static void source_destroy(struct wlr_data_source *base) {
++    struct clipboard_source *source = wl_container_of(base, source, base);
++    source_unref(source);
++}
++
++static const struct wlr_data_source_impl source_impl = {
++    .send = source_send,
++    .destroy = source_destroy,
++};
++
++static struct wlr_data_source *create_source(struct umbriel_anland_clipboard *bridge, char *text, size_t size) {
++    struct clipboard_source *source = calloc(1, sizeof(*source));
++    if (!source) {
++        free(text);
++        return NULL;
++    }
++    wlr_data_source_init(&source->base, &source_impl);
++    source->bridge = bridge;
++    source->text = text;
++    source->size = size;
++    source->refs = 1;
++    for (size_t i = 0; i < G_N_ELEMENTS(text_mimes); ++i) {
++        /* wlroots frees every entry before invoking source_destroy. */
++        char **slot = wl_array_add(&source->base.mime_types, sizeof(*slot));
++        if (!slot || !(*slot = strdup(text_mimes[i]))) {
++            wlr_data_source_destroy(&source->base);
++            return NULL;
++        }
++    }
++    return &source->base;
++}
++
++static void cancel_export(struct umbriel_anland_clipboard *bridge) {
++    stop_watch(&bridge->read_watch);
++    free(bridge->read_text);
++    bridge->read_text = NULL;
++    bridge->read_size = bridge->read_capacity = 0;
++}
++
++/* One deadline per transfer bounds a stalled client, not a large copy that is
++ * still making progress: read_ready re-arms it after every chunk. */
++static int read_expired(void *data) {
++    cancel_export(data);
++    return 0;
++}
++
++static int read_ready(int fd, uint32_t mask, void *data) {
++    struct umbriel_anland_clipboard *bridge = data;
++    if (!(mask & WL_EVENT_ERROR)) {
++        /* HANGUP can arrive together with the last bytes. Only EOF commits. */
++        for (unsigned i = 0; i < 16; ++i) {
++            if (bridge->read_size == bridge->read_capacity) {
++                size_t capacity = bridge->read_capacity ? bridge->read_capacity * 2 : IO_CHUNK;
++                if (capacity >= UMBRIEL_ANLAND_CLIPBOARD_MAX_BYTES) capacity = UMBRIEL_ANLAND_CLIPBOARD_MAX_BYTES + 1;
++                char *text = realloc(bridge->read_text, capacity);
++                if (!text) break;
++                bridge->read_text = text;
++                bridge->read_capacity = capacity;
++            }
++            size_t room = bridge->read_capacity - bridge->read_size;
++            ssize_t n = read(fd, bridge->read_text + bridge->read_size, MIN(room, (size_t)IO_CHUNK));
++            if (n > 0) {
++                bridge->read_size += (size_t)n;
++                if (bridge->read_size > UMBRIEL_ANLAND_CLIPBOARD_MAX_BYTES) break;
++                wl_event_source_timer_update(bridge->read_watch.deadline, TRANSFER_TIMEOUT_MS);
++            } else if (n == 0) {
++                char *text = bridge->read_text;
++                size_t size = bridge->read_size;
++                bridge->read_text = NULL;
++                cancel_export(bridge);
++                /* An empty transfer sends nothing: the Android clipboard keeps
++                 * its last value. A bounded length also makes GLib reject any
++                 * embedded NUL. */
++                if (size && g_utf8_validate(text, (gssize)size, NULL)) {
++                    text[size] = '\0';
++                    bridge->send(bridge->data, text, size);
++                }
++                free(text);
++                return 0;
++            } else if (errno != EINTR) {
++                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
++                break;
++            }
++            if (i == 15) return 0;
++        }
++    }
++    cancel_export(bridge);
++    return 0;
++}
++
++static void selection_changed(struct wl_listener *listener, void *data) {
++    struct umbriel_anland_clipboard *bridge = wl_container_of(listener, bridge, set_selection);
++    struct wlr_seat *seat = data;
++    struct wlr_data_source *source = seat->selection_source;
++    cancel_export(bridge);
++    if (!bridge->connected || (source && source->impl == &source_impl)) return;
++    size_t best = G_N_ELEMENTS(text_mimes);
++    const char *mime = NULL;
++    char **offered;
++    wl_array_for_each(offered, &source->mime_types) {
++        size_t rank = mime_rank(*offered);
++        if (rank < best) {
++            mime = *offered;
++            best = rank;
++            if (!rank) break;
++        }
++    }
++    if (!mime) return;
++    int fds[2];
++    if (pipe2(fds, O_CLOEXEC) < 0) return;
++    if (!start_watch(&bridge->read_watch, bridge->loop, fds[0], WL_EVENT_READABLE, read_ready, read_expired, bridge)) {
++        close(fds[1]);
++        return;
++    }
++    /* Wayland sources own their write fd and may use blocking writes. */
++    wlr_data_source_send(source, mime, fds[1]);
++}
++
++/* Release loop resources while both the loop and its seat still exist. */
++static void detach_seat(struct umbriel_anland_clipboard *bridge) {
++    wl_list_remove(&bridge->set_selection.link);
++    wl_list_remove(&bridge->seat_destroy.link);
++    bridge->seat = NULL;
++    cancel_export(bridge);
++    for (size_t i = 0; i < MAX_PASTES; ++i) {
++        if (bridge->pastes[i].source) stop_paste(&bridge->pastes[i]);
++    }
++}
++
++static struct clipboard_source *owned_selection(struct umbriel_anland_clipboard *bridge) {
++    struct wlr_data_source *base = bridge->seat->selection_source;
++    if (!base || base->impl != &source_impl) return NULL;
++    struct clipboard_source *source = wl_container_of(base, source, base);
++    return source->bridge == bridge ? source : NULL;
++}
++
++static void seat_destroyed(struct wl_listener *listener, void *data) {
++    (void)data;
++    struct umbriel_anland_clipboard *bridge = wl_container_of(listener, bridge, seat_destroy);
++    struct clipboard_source *source = owned_selection(bridge);
++    if (source) source->bridge = NULL; /* wlroots destroys it after this signal */
++    detach_seat(bridge);
++}
++
++struct umbriel_anland_clipboard *umbriel_anland_clipboard_create(
++        struct wl_event_loop *loop, struct wlr_seat *seat,
++        void (*send)(void *data, const char *text, size_t size), void *data) {
++    if (!loop || !seat || !send) return NULL;
++    struct umbriel_anland_clipboard *bridge = calloc(1, sizeof(*bridge));
++    if (!bridge) return NULL;
++    bridge->loop = loop;
++    bridge->seat = seat;
++    bridge->send = send;
++    bridge->data = data;
++    bridge->read_watch.fd = -1;
++    bridge->set_selection.notify = selection_changed;
++    wl_signal_add(&seat->events.set_selection, &bridge->set_selection);
++    bridge->seat_destroy.notify = seat_destroyed;
++    wl_signal_add(&seat->events.destroy, &bridge->seat_destroy);
++    return bridge;
++}
++
++void umbriel_anland_clipboard_destroy(struct umbriel_anland_clipboard *bridge) {
++    if (!bridge) return;
++    if (bridge->seat) {
++        struct wlr_seat *seat = bridge->seat;
++        struct clipboard_source *source = owned_selection(bridge);
++        if (source) source->bridge = NULL;
++        detach_seat(bridge);
++        if (source) wlr_seat_set_selection(seat, NULL, wl_display_next_serial(seat->display));
++    }
++    free(bridge);
++}
++
++void umbriel_anland_clipboard_set_connected(struct umbriel_anland_clipboard *bridge, bool connected) {
++    if (!bridge || !bridge->seat) return;
++    bridge->connected = connected;
++    if (!connected) cancel_export(bridge);
++    /* Android supplies the initial selection. Reconnection never exports a snapshot. */
++}
++
++void umbriel_anland_clipboard_receive(struct umbriel_anland_clipboard *bridge, char *text, size_t size) {
++    if (!bridge || !bridge->seat || !bridge->connected || !text || !size ||
++            size > UMBRIEL_ANLAND_CLIPBOARD_MAX_BYTES || !g_utf8_validate(text, (gssize)size, NULL)) {
++        free(text);
++        return;
++    }
++    struct wlr_data_source *source = create_source(bridge, text, size);
++    if (!source) return;
++    wlr_seat_set_selection(bridge->seat, source, wl_display_next_serial(bridge->seat->display));
++}
+diff --git a/src/server/anland_clipboard.h b/src/server/anland_clipboard.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6666e5fa90532bb9d8594f6cde47ce2af5fd5ea
+--- /dev/null
++++ b/src/server/anland_clipboard.h
+@@ -0,0 +1,32 @@
++#ifndef UMBRIEL_ANLAND_CLIPBOARD_H
++#define UMBRIEL_ANLAND_CLIPBOARD_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define UMBRIEL_ANLAND_CLIPBOARD_MAX_BYTES (1024u * 1024u)
++
++struct wl_event_loop;
++struct wlr_seat;
++struct umbriel_anland_clipboard;
++
++/* Wayland thread only. The bridge starts disconnected. send borrows exactly
++ * size bytes for the duration of the callback, dispatched on the event loop. */
++struct umbriel_anland_clipboard *umbriel_anland_clipboard_create(
++    struct wl_event_loop *loop, struct wlr_seat *seat,
++    void (*send)(void *data, const char *text, size_t size), void *data);
++void umbriel_anland_clipboard_destroy(struct umbriel_anland_clipboard *bridge);
++void umbriel_anland_clipboard_set_connected(struct umbriel_anland_clipboard *bridge, bool connected);
++
++/* Consumes malloc-owned text on every path. Only a nonempty, valid UTF-8
++ * record replaces the selection. The buffer may omit a trailing NUL. */
++void umbriel_anland_clipboard_receive(struct umbriel_anland_clipboard *bridge, char *text, size_t size);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
